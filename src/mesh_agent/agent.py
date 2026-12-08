@@ -86,6 +86,7 @@ class MeshAgent:
             return history
         cutoff = len(history) - 6
         compacted: list[dict[str, Any]] = []
+        changed_entries: list[dict[str, str]] = []
         for idx, item in enumerate(history):
             if idx < 2 or idx >= cutoff or item.get("role") != "tool_results":
                 compacted.append(item)
@@ -95,8 +96,18 @@ class MeshAgent:
                 c = str(r.get("content") or "")
                 if len(c) > 1200:
                     c = c[:400] + f"\n... [compacted {len(c)} chars; full output in {self.out_dir}] ...\n" + c[-300:]
+                    changed_entries.append({"tool_call_id": str(r.get("id") or ""), "content": c})
                 new_res.append({**r, "content": c})
             compacted.append({**item, "results": new_res})
+        if changed_entries:
+            self._record_session(
+                {
+                    "type": "compaction",
+                    "turn": self.turn,
+                    "ctx_tokens": self.last_ctx_tok,
+                    "entries": changed_entries,
+                }
+            )
         return compacted
 
     async def run(self, prompt: str, stop_event: asyncio.Event, *, max_turns: int = 200) -> None:

@@ -285,7 +285,7 @@ async def test_tool_executor_remote_write_leaves_no_backups(monkeypatch, tmp_pat
 
     def fake_ssh(target, script, timeout_s=20.0):
         captured_scripts.append((target, script))
-        return 0, ""
+        return 0, "", ""
 
     monkeypatch.setattr("mesh_agent.tools._ssh_run", fake_ssh)
     ex = ToolExecutor(out_dir=tmp_path / "out", output_cap=16384)
@@ -295,6 +295,95 @@ async def test_tool_executor_remote_write_leaves_no_backups(monkeypatch, tmp_pat
     assert len(captured_scripts) == 1
     assert "mesh-backups" not in captured_scripts[0][1]
     assert "trap 'rm -f \"$tmp\"' EXIT" in captured_scripts[0][1]
+
+
+async def test_tool_executor_remote_edit_does_not_corrupt_file_with_ssh_stderr(monkeypatch, tmp_path):
+    import base64
+
+    written_payloads = []
+
+    def fake_ssh(target, script, timeout_s=20.0):
+        if 'cat "$p"' in script:
+            return 0, "port=80\ndebug=true\n", "Warning: Permanently added 'web' to known hosts.\n"
+        # Extract the base64 payload from the first heredoc block.
+        lines = script.splitlines()
+        start = next(i + 1 for i, ln in enumerate(lines) if "<<'__MESH_B64__'" in ln)
+        end = lines.index("__MESH_B64__", start)
+        b64 = "\n".join(lines[start:end]).strip()
+        written_payloads.append(base64.b64decode(b64).decode("utf-8"))
+        return 0, "", ""
+
+    monkeypatch.setattr("mesh_agent.tools._ssh_run", fake_ssh)
+    ex = ToolExecutor(out_dir=tmp_path / "out", output_cap=16384)
+    out, is_err = await ex.execute(
+        "edit",
+        {"path": "/etc/app.conf", "old_text": "debug=true", "new_text": "debug=false", "host": "root@web"},
+        "t1_0",
+    )
+    assert not is_err
+    assert written_payloads == ["port=80\ndebug=false\n"]
+
+
+async def test_agent_records_compaction_in_session_log(tmp_path):
+    agent = MeshAgent(
+        llm=FakeLLM([]),
+        emitter=MemorySink(),
+        compact_threshold_tok=1000,
+        session_dir=tmp_path / "sessions",
+    )
+    agent.last_ctx_tok = 1500
+    agent.turn = 6
+    big = "X" * 2000
+    history = [
+        {"role": "system", "text": "sys"},
+        {"role": "user", "text": "task"},
+        {"role": "assistant", "text": "", "tool_calls": [{"id": "c1", "name": "bash", "arguments": {"command": "ls"}}]},
+        {"role": "tool_results", "results": [{"id": "c1", "name": "bash", "content": big, "is_error": False}]},
+        *({"role": "user", "text": f"turn {i}"} for i in range(7)),
+    ]
+
+    compacted = agent.manage_context(history)
+    assert len(compacted[3]["results"][0]["content"]) < len(big)
+
+    records = [json.loads(line) for line in agent.session_file.read_text(encoding="utf-8").splitlines()]
+    assert len(records) == 1
+    assert records[0]["type"] == "compaction"
+    assert records[0]["entries"][0]["tool_call_id"] == "c1"
+    assert records[0]["entries"][0]["content"] == compacted[3]["results"][0]["content"]
+
+    # Calling manage_context again on already-compacted history logs nothing new.
+    agent.manage_context(compacted)
+    assert len(agent.session_file.read_text(encoding="utf-8").splitlines()) == 1
+
+
+async def test_cli_end_event_is_not_aborted_on_model_cutoff(tmp_path, monkeypatch, capsys):
+    from mesh_agent import __main__ as cli
+
+    cfg = tmp_path / "cfg.json"
+    cfg.write_text(json.dumps({
+        "provider": "tinker",
+        "model": "thinkingmachines/Inkling-2-Small",
+        "baseUrl": "http://127.0.0.1:9/tinker",
+        "apiKey": "proxy",
+    }))
+
+    async def fake_complete(self, history):
+        return {
+            "text": "truncated",
+            "reasoning": None,
+            "tool_calls": [],
+            "usage": {"input": 10, "cacheRead": 0, "output": 16384},
+            "stop_reason": "max_tokens",
+            "truncated": True,
+        }
+
+    monkeypatch.setattr(ProxyLLM, "complete", fake_complete)
+    monkeypatch.setattr(sys, "stdin", io.StringIO("run"))
+    rc = await cli.amain(["--config", str(cfg), "--session-dir", str(tmp_path / "sessions")])
+    assert rc == 0
+    events = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert [e["type"] for e in events] == ["start", "message", "error", "end"]
+    assert events[-1] == {"type": "end", "is_error": False}
 
 
 async def test_event_emitter_writes_ndjson():

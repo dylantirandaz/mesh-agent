@@ -82,7 +82,7 @@ MESH_TOOL_DEFS: list[dict[str, Any]] = [
 ]
 
 
-def _ssh_run(target: str, script: str, timeout_s: float = 20.0) -> tuple[int, str]:
+def _ssh_run(target: str, script: str, timeout_s: float = 20.0) -> tuple[int, str, str]:
     try:
         proc = subprocess.run(
             ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", target, "sh", "-s"],
@@ -91,15 +91,11 @@ def _ssh_run(target: str, script: str, timeout_s: float = 20.0) -> tuple[int, st
             capture_output=True,
             timeout=timeout_s,
         )
-        out = proc.stdout or ""
-        err = proc.stderr or ""
-        if err and out:
-            return proc.returncode, f"{out}\n[stderr] {err}"
-        return proc.returncode, out or err
+        return proc.returncode, proc.stdout or "", proc.stderr or ""
     except subprocess.TimeoutExpired:
-        return 124, f"ssh timeout after {timeout_s:.0f}s"
+        return 124, "", f"ssh timeout after {timeout_s:.0f}s"
     except Exception as exc:
-        return 1, f"ssh error: {exc}"
+        return 1, "", f"ssh error: {exc}"
 
 
 class ToolExecutor:
@@ -225,9 +221,10 @@ class ToolExecutor:
             'fi\n'
             'mv -f "$tmp" "$p"\n'
         )
-        rc, out = _ssh_run(target, script, timeout_s=25.0)
+        rc, out, err = _ssh_run(target, script, timeout_s=25.0)
         if rc != 0:
-            return False, (out.strip() or f"remote atomic write failed (rc={rc})")
+            detail = f"{out.strip()}\n{err.strip()}".strip() if (out.strip() and err.strip()) else (out.strip() or err.strip())
+            return False, (detail or f"remote atomic write failed (rc={rc})")
         return True, ""
 
     async def exec_bash(self, command: str, timeout_s: int, tag: str) -> tuple[str, bool]:
@@ -303,9 +300,10 @@ class ToolExecutor:
             'echo "__MESH_TOTAL__ $tot"\n'
             f'awk \'NR>={off} && NR<={end} {{printf "%5d | %s\\n", NR, $0}}\' "$p"\n'
         )
-        rc, out = _ssh_run(target, script, timeout_s=20.0)
+        rc, out, err = _ssh_run(target, script, timeout_s=20.0)
         if rc != 0 or out.startswith("__MESH_ERR__:"):
-            return f"error reading {target}:{path_str}: {out.replace('__MESH_ERR__:', '').strip()}", True
+            detail = (out if out.startswith("__MESH_ERR__:") else (err or out)).replace("__MESH_ERR__:", "").strip()
+            return f"error reading {target}:{path_str}: {detail}", True
         lines = out.splitlines()
         total = "?"
         body = lines
@@ -338,9 +336,10 @@ class ToolExecutor:
                 'if [ ! -f "$p" ]; then echo "__MESH_ERR__: file not found: $p"; exit 1; fi\n'
                 'cat "$p"\n'
             )
-            rc, content = _ssh_run(target, script, timeout_s=20.0)
+            rc, content, err = _ssh_run(target, script, timeout_s=20.0)
             if rc != 0 or content.startswith("__MESH_ERR__:"):
-                return f"error reading {target}:{path_str}: {content.replace('__MESH_ERR__:', '').strip()}", True
+                detail = (content if content.startswith("__MESH_ERR__:") else (err or content)).replace("__MESH_ERR__:", "").strip()
+                return f"error reading {target}:{path_str}: {detail}", True
             label = f"{target}:{path_str}"
 
         count = content.count(old_text)

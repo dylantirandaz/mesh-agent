@@ -29,6 +29,8 @@ async def amain(argv: list[str] | None = None) -> int:
     cfg = json.loads(Path(args.config).read_text(encoding="utf-8"))
     prompt = "" if sys.stdin.isatty() else sys.stdin.read()
     output_cap = int(args.output_cap or cfg.get("outputCap") or 16384)
+    default_compact = 50_000 if str(cfg.get("provider") or "") == "tinker" else 180_000
+    compact_threshold_tok = int(cfg.get("compactThresholdTok") or default_compact)
     session_dir = Path(args.session_dir) if args.session_dir else None
 
     stop_event = asyncio.Event()
@@ -47,10 +49,11 @@ async def amain(argv: list[str] | None = None) -> int:
         emitter=emitter,
         output_cap=output_cap,
         timeout_budget_sec=args.timeout_budget,
+        compact_threshold_tok=compact_threshold_tok,
         session_dir=session_dir,
     )
     await agent.run(prompt, stop_event)
-    await emitter.emit({"type": "end", "is_error": agent.had_error})
+    await emitter.emit({"type": "end", "is_error": stop_event.is_set()})
     return 0
 
 
