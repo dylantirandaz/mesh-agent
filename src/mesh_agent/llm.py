@@ -1,0 +1,559 @@
+from __future__ import annotations
+
+import ast
+import asyncio
+import json
+import random
+import re
+import time
+import urllib.error
+import urllib.request
+import uuid
+from typing import Any, Protocol
+
+
+_FENCED_RE = re.compile(r"```(?:json|tool_call)?\s*(\{.*?\})\s*```", re.DOTALL)
+_TRAIL_RE = re.compile(r",\s*([}\]])")
+_RETRYABLE_HTTP = {429, 500, 502, 503, 504, 529}
+_GOOGLE_THINKING_LEVELS = {
+    "minimal": "MINIMAL",
+    "low": "LOW",
+    "medium": "MEDIUM",
+    "high": "HIGH",
+    "xhigh": "HIGH",
+    "max": "HIGH",
+}
+
+
+class LLMClient(Protocol):
+    async def complete(self, history: list[dict[str, Any]]) -> dict[str, Any]: ...
+
+
+def _is_number(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def build_usage(
+    input_tok: int,
+    cache_read_tok: int,
+    output_tok: int,
+    raw_cost: Any = None,
+    *,
+    cache_write_tok: int = 0,
+    reasoning_tok: int = 0,
+) -> dict[str, Any]:
+    """Build normalized usage metadata; include cost only when reported by the provider."""
+    usage: dict[str, Any] = {
+        "input": max(0, int(input_tok)),
+        "cacheRead": max(0, int(cache_read_tok)),
+        "output": max(0, int(output_tok)),
+    }
+    if cache_write_tok > 0:
+        usage["cacheWrite"] = int(cache_write_tok)
+    if reasoning_tok > 0:
+        usage["reasoning"] = int(reasoning_tok)
+
+    if isinstance(raw_cost, dict) and _is_number(raw_cost.get("total")):
+        cost_obj: dict[str, float] = {"total": max(0.0, float(raw_cost["total"]))}
+        for key in ("input", "cacheRead", "cacheWrite", "output"):
+            if _is_number(raw_cost.get(key)):
+                cost_obj[key] = max(0.0, float(raw_cost[key]))
+        usage["cost"] = cost_obj
+    elif _is_number(raw_cost) and float(raw_cost) >= 0:
+        usage["cost"] = {"total": float(raw_cost)}
+
+    return usage
+
+
+def repair_tool_args(raw: Any) -> dict[str, Any]:
+    """Recover a dict from malformed JSON tool arguments emitted by some providers."""
+    if isinstance(raw, dict):
+        return raw
+    text = str(raw or "{}").strip()
+    try:
+        obj = json.loads(text)
+        if isinstance(obj, dict):
+            return obj
+    except ValueError:
+        pass
+    m = _FENCED_RE.search(text)
+    cand = m.group(1) if m else text
+    s, e = cand.find("{"), cand.rfind("}")
+    if s != -1 and e > s:
+        cand = cand[s : e + 1]
+    cleaned = _TRAIL_RE.sub(r"\1", cand)
+    for loader in (json.loads, ast.literal_eval):
+        try:
+            obj = loader(cleaned)
+            if isinstance(obj, dict):
+                return obj
+        except (ValueError, SyntaxError):
+            pass
+    return {"command": text}
+
+
+class ProxyLLM:
+    """Multi-provider HTTP client supporting OpenRouter, OpenAI, Anthropic, Tinker, and Google."""
+
+    def __init__(
+        self,
+        cfg: dict[str, Any],
+        tools: list[dict[str, Any]],
+        *,
+        max_retries: int = 5,
+        retry_base_sec: float = 1.0,
+    ) -> None:
+        self.provider = str(cfg["provider"])
+        self.model = str(cfg["model"])
+        self.base_url = str(cfg["baseUrl"]).rstrip("/")
+        self.api_key = str(cfg["apiKey"])
+        raw_effort = cfg.get("effort")
+        self.effort = str(raw_effort).strip().lower() if raw_effort is not None and str(raw_effort).strip() else None
+        raw_max_tokens = cfg.get("maxTokens")
+        self.max_tokens = int(raw_max_tokens) if raw_max_tokens is not None else None
+        self.tools = tools
+        self.max_retries = max_retries
+        self.retry_base_sec = retry_base_sec
+        self.session_id = uuid.uuid4().hex
+
+    def _post(self, url: str, headers: dict[str, str], payload: dict[str, Any]) -> dict[str, Any]:
+        data = json.dumps(payload).encode("utf-8")
+        last_err: Exception | None = None
+        for attempt in range(self.max_retries):
+            req = urllib.request.Request(
+                url,
+                data=data,
+                headers={"Content-Type": "application/json", **headers},
+                method="POST",
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=240) as resp:
+                    raw = resp.read().decode("utf-8", errors="replace")
+                    return json.loads(raw)
+            except urllib.error.HTTPError as exc:
+                body = ""
+                try:
+                    body = exc.read().decode("utf-8", errors="replace")[:500]
+                except Exception:
+                    pass
+                last_err = RuntimeError(f"HTTP {exc.code}: {body}")
+                if exc.code in _RETRYABLE_HTTP and attempt + 1 < self.max_retries:
+                    time.sleep(min(20.0, self.retry_base_sec * (2**attempt)) + random.uniform(0.0, 0.5))
+                    continue
+                raise last_err from exc
+            except (urllib.error.URLError, TimeoutError, ValueError) as exc:
+                last_err = exc
+                if attempt + 1 < self.max_retries:
+                    time.sleep(min(20.0, self.retry_base_sec * (2**attempt)))
+                    continue
+                raise
+        raise last_err or RuntimeError("LLM request failed")
+
+    async def complete(self, history: list[dict[str, Any]]) -> dict[str, Any]:
+        if self.provider == "openrouter":
+            return await self._complete_openrouter(history)
+        if self.provider in ("anthropic", "tinker"):
+            return await self._complete_anthropic(history)
+        if self.provider == "openai":
+            return await self._complete_openai_responses(history)
+        if self.provider == "google":
+            return await self._complete_google(history)
+        raise ValueError(f"Unsupported provider: {self.provider}")
+
+    async def _complete_openrouter(self, history: list[dict[str, Any]]) -> dict[str, Any]:
+        msgs: list[dict[str, Any]] = []
+        for item in history:
+            role = item["role"]
+            if role in ("system", "user"):
+                msgs.append({"role": role, "content": item["text"]})
+            elif role == "assistant":
+                m: dict[str, Any] = {"role": "assistant", "content": item.get("text") or ""}
+                if item.get("reasoning_details"):
+                    m["reasoning_details"] = item["reasoning_details"]
+                if item.get("tool_calls"):
+                    m["tool_calls"] = [
+                        {
+                            "id": tc["id"],
+                            "type": "function",
+                            "function": {"name": tc["name"], "arguments": json.dumps(tc["arguments"])},
+                        }
+                        for tc in item["tool_calls"]
+                    ]
+                msgs.append(m)
+            elif role == "tool_results":
+                for r in item["results"]:
+                    msgs.append({"role": "tool", "tool_call_id": r["id"], "content": r["content"]})
+
+        tools_payload = [
+            {
+                "type": "function",
+                "function": {"name": t["name"], "description": t["description"], "parameters": t["parameters"]},
+            }
+            for t in self.tools
+        ]
+        # Anthropic/Gemini routes behind OpenRouter benefit from explicit cache breakpoints.
+        if any(k in self.model.lower() for k in ("claude", "anthropic", "gemini")):
+            if tools_payload:
+                tools_payload[-1]["cache_control"] = {"type": "ephemeral"}
+            if msgs and msgs[0].get("role") == "system":
+                msgs[0]["content"] = [
+                    {"type": "text", "text": msgs[0]["content"], "cache_control": {"type": "ephemeral"}}
+                ]
+            for m in reversed(msgs):
+                if m.get("role") in ("user", "tool") and isinstance(m.get("content"), str):
+                    m["content"] = [
+                        {"type": "text", "text": m["content"], "cache_control": {"type": "ephemeral"}}
+                    ]
+                    break
+
+        body: dict[str, Any] = {
+            "model": self.model,
+            "messages": msgs,
+            "tools": tools_payload,
+            "usage": {"include": True},
+        }
+        if self.max_tokens is not None:
+            body["max_tokens"] = self.max_tokens
+        if self.effort == "off":
+            body["reasoning"] = {"enabled": False}
+        elif self.effort is not None:
+            body["reasoning"] = {"effort": self.effort}
+
+        raw = await asyncio.to_thread(
+            self._post,
+            f"{self.base_url}/chat/completions",
+            {"Authorization": f"Bearer {self.api_key}", "x-session-id": self.session_id},
+            body,
+        )
+        ch = (raw.get("choices") or [{}])[0]
+        msg = ch.get("message") or {}
+        finish_reason = ch.get("finish_reason")
+        u = raw.get("usage") or {}
+        p_det = u.get("prompt_tokens_details") or {}
+        c_det = u.get("completion_tokens_details") or {}
+        cached = int(p_det.get("cached_tokens") or u.get("cache_read_input_tokens") or 0)
+        cache_write = int(p_det.get("cache_write_tokens") or u.get("cache_creation_input_tokens") or 0)
+        reasoning_tok = int(c_det.get("reasoning_tokens") or 0)
+        p_tok = int(u.get("prompt_tokens") or 0)
+        usage = build_usage(
+            max(0, p_tok - cached - cache_write),
+            cached,
+            int(u.get("completion_tokens") or 0),
+            u.get("cost"),
+            cache_write_tok=cache_write,
+            reasoning_tok=reasoning_tok,
+        )
+        calls = [
+            {
+                "id": tc.get("id") or f"tc_{i}",
+                "name": (tc.get("function") or {}).get("name") or "",
+                "arguments": repair_tool_args((tc.get("function") or {}).get("arguments")),
+            }
+            for i, tc in enumerate(msg.get("tool_calls") or [])
+        ]
+        r_details = msg.get("reasoning_details") if isinstance(msg.get("reasoning_details"), list) else None
+        return {
+            "text": msg.get("content") or None,
+            "reasoning": msg.get("reasoning") or msg.get("reasoning_content") or None,
+            "reasoning_details": r_details,
+            "tool_calls": calls,
+            "usage": usage,
+            "stop_reason": finish_reason,
+            "truncated": finish_reason == "length",
+        }
+
+    async def _complete_anthropic(self, history: list[dict[str, Any]]) -> dict[str, Any]:
+        sys_parts: list[str] = []
+        anth_msgs: list[dict[str, Any]] = []
+        for item in history:
+            role = item["role"]
+            if role == "system":
+                sys_parts.append(item["text"])
+            elif role == "user":
+                anth_msgs.append({"role": "user", "content": item["text"]})
+            elif role == "assistant":
+                raw_blocks = item.get("anthropic_blocks")
+                if isinstance(raw_blocks, list) and raw_blocks:
+                    blocks = list(raw_blocks)
+                else:
+                    blocks = []
+                    if item.get("text"):
+                        blocks.append({"type": "text", "text": item["text"]})
+                    for tc in item.get("tool_calls") or []:
+                        blocks.append({"type": "tool_use", "id": tc["id"], "name": tc["name"], "input": tc["arguments"]})
+                if blocks:
+                    anth_msgs.append({"role": "assistant", "content": blocks})
+            elif role == "tool_results":
+                anth_msgs.append(
+                    {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "tool_result",
+                                "tool_use_id": r["id"],
+                                "content": r["content"],
+                                "is_error": bool(r.get("is_error")),
+                            }
+                            for r in item["results"]
+                        ],
+                    }
+                )
+
+        default_max = 16384 if self.provider == "tinker" else 32768
+        body: dict[str, Any] = {
+            "model": self.model,
+            "max_tokens": self.max_tokens if self.max_tokens is not None else default_max,
+            "system": "\n\n".join(sys_parts),
+            "messages": anth_msgs,
+            "tools": [
+                {"name": t["name"], "description": t["description"], "input_schema": t["parameters"]}
+                for t in self.tools
+            ],
+        }
+        if self.effort == "off":
+            body["thinking"] = {"type": "disabled"}
+        elif self.effort is not None:
+            mapped_effort = "low" if self.effort == "minimal" else self.effort
+            body["thinking"] = {"type": "adaptive"}
+            body["output_config"] = {"effort": mapped_effort}
+
+        raw = await asyncio.to_thread(
+            self._post,
+            f"{self.base_url}/v1/messages",
+            {"x-api-key": self.api_key, "anthropic-version": "2023-06-01"},
+            body,
+        )
+        content_blocks = raw.get("content") or []
+        texts, thinks, calls = [], [], []
+        preserved_blocks: list[dict[str, Any]] = []
+        for i, b in enumerate(content_blocks):
+            btype = b.get("type")
+            if btype in ("thinking", "redacted_thinking", "text", "tool_use"):
+                preserved_blocks.append(b)
+            if btype == "text":
+                texts.append(b.get("text") or "")
+            elif btype == "thinking":
+                thinks.append(b.get("thinking") or "")
+            elif btype == "tool_use":
+                calls.append(
+                    {
+                        "id": b.get("id") or f"tu_{i}",
+                        "name": b.get("name") or "",
+                        "arguments": repair_tool_args(b.get("input")),
+                    }
+                )
+        u = raw.get("usage") or {}
+        out_det = u.get("output_tokens_details") or {}
+        usage = build_usage(
+            int(u.get("input_tokens") or 0),
+            int(u.get("cache_read_input_tokens") or 0),
+            int(u.get("output_tokens") or 0),
+            u.get("cost"),
+            cache_write_tok=int(u.get("cache_creation_input_tokens") or 0),
+            reasoning_tok=int(out_det.get("thinking_tokens") or 0),
+        )
+        stop_reason = raw.get("stop_reason")
+        return {
+            "text": "\n".join(texts) or None,
+            "reasoning": "\n".join(thinks) or None,
+            "anthropic_blocks": preserved_blocks or None,
+            "tool_calls": calls,
+            "usage": usage,
+            "stop_reason": stop_reason,
+            "truncated": stop_reason == "max_tokens",
+        }
+
+    async def _complete_openai_responses(self, history: list[dict[str, Any]]) -> dict[str, Any]:
+        sys_parts: list[str] = []
+        inp: list[dict[str, Any]] = []
+        for item in history:
+            role = item["role"]
+            if role == "system":
+                sys_parts.append(item["text"])
+            elif role == "user":
+                inp.append({"type": "message", "role": "user", "content": item["text"]})
+            elif role == "assistant":
+                if item.get("text"):
+                    inp.append({"type": "message", "role": "assistant", "content": item["text"]})
+                for tc in item.get("tool_calls") or []:
+                    inp.append(
+                        {
+                            "type": "function_call",
+                            "call_id": tc["id"],
+                            "name": tc["name"],
+                            "arguments": json.dumps(tc["arguments"]),
+                        }
+                    )
+            elif role == "tool_results":
+                for r in item["results"]:
+                    inp.append({"type": "function_call_output", "call_id": r["id"], "output": r["content"]})
+
+        body: dict[str, Any] = {
+            "model": self.model,
+            "instructions": "\n\n".join(sys_parts),
+            "input": inp,
+            "tools": [
+                {"type": "function", "name": t["name"], "description": t["description"], "parameters": t["parameters"]}
+                for t in self.tools
+            ],
+        }
+        if self.max_tokens is not None:
+            body["max_output_tokens"] = self.max_tokens
+        if self.effort == "off":
+            body["reasoning"] = {"effort": "none"}
+        elif self.effort is not None:
+            body["reasoning"] = {"effort": self.effort}
+
+        raw = await asyncio.to_thread(
+            self._post,
+            f"{self.base_url}/responses",
+            {"Authorization": f"Bearer {self.api_key}"},
+            body,
+        )
+        texts, thinks, calls = [], [], []
+        for i, item in enumerate(raw.get("output") or []):
+            itype = item.get("type")
+            if itype == "message":
+                for part in item.get("content") or []:
+                    if part.get("type") in ("output_text", "text") and part.get("text"):
+                        texts.append(part["text"])
+            elif itype == "reasoning":
+                for s in item.get("summary") or []:
+                    if s.get("text"):
+                        thinks.append(s["text"])
+            elif itype == "function_call":
+                calls.append(
+                    {
+                        "id": item.get("call_id") or item.get("id") or f"fc_{i}",
+                        "name": item.get("name") or "",
+                        "arguments": repair_tool_args(item.get("arguments")),
+                    }
+                )
+        u = raw.get("usage") or {}
+        cached = int((u.get("input_tokens_details") or {}).get("cached_tokens") or 0)
+        reasoning_tok = int((u.get("output_tokens_details") or {}).get("reasoning_tokens") or 0)
+        in_tot = int(u.get("input_tokens") or 0)
+        usage = build_usage(
+            max(0, in_tot - cached),
+            cached,
+            int(u.get("output_tokens") or 0),
+            u.get("cost"),
+            reasoning_tok=reasoning_tok,
+        )
+        status = raw.get("status")
+        incomplete_reason = (raw.get("incomplete_details") or {}).get("reason")
+        truncated = status == "incomplete" and incomplete_reason == "max_output_tokens"
+        api_error = None
+        if status == "failed":
+            err_obj = raw.get("error") or {}
+            api_error = str(err_obj.get("message") or "OpenAI response failed")
+        return {
+            "text": "\n".join(texts) or None,
+            "reasoning": "\n".join(thinks) or None,
+            "tool_calls": calls,
+            "usage": usage,
+            "stop_reason": incomplete_reason or status,
+            "truncated": truncated,
+            "api_error": api_error,
+        }
+
+    async def _complete_google(self, history: list[dict[str, Any]]) -> dict[str, Any]:
+        sys_parts: list[str] = []
+        contents: list[dict[str, Any]] = []
+        for item in history:
+            role = item["role"]
+            if role == "system":
+                sys_parts.append(item["text"])
+            elif role == "user":
+                contents.append({"role": "user", "parts": [{"text": item["text"]}]})
+            elif role == "assistant":
+                raw_parts = item.get("google_parts")
+                if isinstance(raw_parts, list) and raw_parts:
+                    parts = list(raw_parts)
+                else:
+                    parts = []
+                    if item.get("text"):
+                        parts.append({"text": item["text"]})
+                    for tc in item.get("tool_calls") or []:
+                        parts.append({"functionCall": {"name": tc["name"], "args": tc["arguments"]}})
+                if parts:
+                    contents.append({"role": "model", "parts": parts})
+            elif role == "tool_results":
+                contents.append(
+                    {
+                        "role": "user",
+                        "parts": [
+                            {"functionResponse": {"name": r["name"], "response": {"output": r["content"]}}}
+                            for r in item["results"]
+                        ],
+                    }
+                )
+
+        gen_cfg: dict[str, Any] = {}
+        if self.max_tokens is not None:
+            gen_cfg["maxOutputTokens"] = self.max_tokens
+        if self.effort == "off":
+            gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
+        elif self.effort is not None:
+            level = _GOOGLE_THINKING_LEVELS.get(self.effort, "HIGH")
+            gen_cfg["thinkingConfig"] = {"includeThoughts": True, "thinkingLevel": level}
+
+        body: dict[str, Any] = {
+            "systemInstruction": {"parts": [{"text": "\n\n".join(sys_parts)}]},
+            "contents": contents,
+            "tools": [{"functionDeclarations": self.tools}],
+        }
+        if gen_cfg:
+            body["generationConfig"] = gen_cfg
+
+        raw = await asyncio.to_thread(
+            self._post,
+            f"{self.base_url}/models/{self.model}:generateContent",
+            {"x-goog-api-key": self.api_key},
+            body,
+        )
+        candidates = raw.get("candidates") or []
+        if not candidates:
+            block = (raw.get("promptFeedback") or {}).get("blockReason")
+            return {
+                "text": None,
+                "reasoning": None,
+                "google_parts": None,
+                "tool_calls": [],
+                "usage": build_usage(0, 0, 0, None),
+                "stop_reason": block or "NO_CANDIDATES",
+                "truncated": False,
+                "api_error": f"Google response returned no candidates ({block or 'empty'})",
+            }
+        cand = candidates[0]
+        parts_out = (cand.get("content") or {}).get("parts") or []
+        texts, thinks, calls = [], [], []
+        for i, p in enumerate(parts_out):
+            if p.get("thought") and p.get("text"):
+                thinks.append(p["text"])
+            elif p.get("text"):
+                texts.append(p["text"])
+            elif p.get("functionCall"):
+                fc = p["functionCall"]
+                calls.append({"id": f"gc_{i}", "name": fc.get("name") or "", "arguments": repair_tool_args(fc.get("args"))})
+        u = raw.get("usageMetadata") or {}
+        cached = int(u.get("cachedContentTokenCount") or 0)
+        p_tok = int(u.get("promptTokenCount") or 0)
+        thoughts_tok = int(u.get("thoughtsTokenCount") or 0)
+        usage = build_usage(
+            max(0, p_tok - cached),
+            cached,
+            int(u.get("candidatesTokenCount") or 0),
+            None,
+            reasoning_tok=thoughts_tok,
+        )
+        finish_reason = cand.get("finishReason")
+        return {
+            "text": "\n".join(texts) or None,
+            "reasoning": "\n".join(thinks) or None,
+            "google_parts": parts_out or None,
+            "tool_calls": calls,
+            "usage": usage,
+            "stop_reason": finish_reason,
+            "truncated": finish_reason == "MAX_TOKENS",
+        }
