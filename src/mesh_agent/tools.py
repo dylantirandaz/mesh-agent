@@ -310,34 +310,50 @@ class ToolExecutor:
             return f"write error ({label}): {err_msg}", True
         return f"Wrote {label} atomically ({len(out_bytes)} bytes, {content.count(chr(10)) + 1} lines).", False
 
+    @staticmethod
+    def _parse_int(value: Any, default: int, name: str) -> int:
+        if value is None or value == "":
+            return default
+        if isinstance(value, bool):
+            raise ValueError(f"{name} must be an integer, got {value!r}")
+        try:
+            return int(value)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"{name} must be an integer, got {value!r}") from exc
+
     async def execute(self, tool_name: str, args: dict[str, Any], tag: str) -> tuple[str, bool]:
+        if "_parse_error" in args:
+            return f"error: {args['_parse_error']}", True
         name = (tool_name or "bash").strip().lower()
-        if name == "read":
-            return await asyncio.to_thread(
-                self._exec_read_sync,
-                str(args.get("path") or ""),
-                int(args.get("offset") or 1),
-                int(args.get("limit") or 200),
-                args.get("host"),
+        try:
+            if name == "read":
+                return await asyncio.to_thread(
+                    self._exec_read_sync,
+                    str(args.get("path") or ""),
+                    self._parse_int(args.get("offset"), 1, "offset"),
+                    self._parse_int(args.get("limit"), 200, "limit"),
+                    args.get("host"),
+                    tag,
+                )
+            if name == "edit":
+                return await asyncio.to_thread(
+                    self._exec_edit_sync,
+                    str(args.get("path") or ""),
+                    str(args.get("old_text") or ""),
+                    str(args.get("new_text") or ""),
+                    args.get("host"),
+                )
+            if name == "write":
+                return await asyncio.to_thread(
+                    self._exec_write_sync,
+                    str(args.get("path") or ""),
+                    str(args.get("content") or ""),
+                    args.get("host"),
+                )
+            return await self.exec_bash(
+                str(args.get("command") or ""),
+                self._parse_int(args.get("timeout_s"), 120, "timeout_s"),
                 tag,
             )
-        if name == "edit":
-            return await asyncio.to_thread(
-                self._exec_edit_sync,
-                str(args.get("path") or ""),
-                str(args.get("old_text") or ""),
-                str(args.get("new_text") or ""),
-                args.get("host"),
-            )
-        if name == "write":
-            return await asyncio.to_thread(
-                self._exec_write_sync,
-                str(args.get("path") or ""),
-                str(args.get("content") or ""),
-                args.get("host"),
-            )
-        return await self.exec_bash(
-            str(args.get("command") or ""),
-            int(args.get("timeout_s") or 120),
-            tag,
-        )
+        except ValueError as exc:
+            return f"error: {exc}", True

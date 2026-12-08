@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import random
+import re
 import time
 import urllib.error
 import urllib.request
@@ -10,6 +11,7 @@ import uuid
 from typing import Any
 
 
+_TRAIL_RE = re.compile(r",\s*([}\]])")
 _RETRYABLE_HTTP = {429, 500, 502, 503, 504, 529}
 _GOOGLE_THINKING_LEVELS = {
     "minimal": "MINIMAL",
@@ -61,21 +63,19 @@ def parse_tool_args(raw: Any) -> dict[str, Any]:
     if isinstance(raw, dict):
         return raw
     text = str(raw or "{}").strip()
-    try:
-        obj = json.loads(text)
-        if isinstance(obj, dict):
-            return obj
-    except ValueError:
-        pass
     s, e = text.find("{"), text.rfind("}")
+    candidates = [text]
     if s != -1 and e > s:
-        try:
-            obj = json.loads(text[s : e + 1])
-            if isinstance(obj, dict):
-                return obj
-        except ValueError:
-            pass
-    return {"command": text}
+        candidates.append(text[s : e + 1])
+    for cand in candidates:
+        for variant in (cand, _TRAIL_RE.sub(r"\1", cand)):
+            try:
+                obj = json.loads(variant)
+                if isinstance(obj, dict):
+                    return obj
+            except ValueError:
+                pass
+    return {"_parse_error": f"invalid JSON tool arguments: {text[:200]}"}
 
 
 class ProxyLLM:

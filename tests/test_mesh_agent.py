@@ -43,9 +43,10 @@ def test_build_usage_preserves_provider_scalar_and_dict_costs():
     "raw,expected",
     [
         ({"command": "ls"}, {"command": "ls"}),
-        ('{"command": "id"}', {"command": "id"}),
+        ('{"command": "id",}', {"command": "id"}),
+        ('{"path": "/etc/x", "content": "a",}', {"path": "/etc/x", "content": "a"}),
         ('```json\n{"path": "/etc/hosts"}\n```', {"path": "/etc/hosts"}),
-        ("not json", {"command": "not json"}),
+        ("not json", {"_parse_error": "invalid JSON tool arguments: not json"}),
     ],
 )
 def test_parse_tool_args(raw, expected):
@@ -306,6 +307,23 @@ async def test_tool_executor_remote_edit_does_not_corrupt_file_with_ssh_stderr(m
     )
     assert not is_err
     assert written_payloads == ["port=80\ndebug=false\n"]
+
+
+@pytest.mark.parametrize(
+    "tool,args,match",
+    [
+        ("bash", {"command": "echo hi", "timeout_s": "60s"}, "timeout_s"),
+        ("bash", {"command": "echo hi", "timeout_s": True}, "timeout_s"),
+        ("read", {"path": "/etc/hosts", "offset": "ten"}, "offset"),
+        ("read", {"path": "/etc/hosts", "limit": "all"}, "limit"),
+        ("bash", {"_parse_error": "invalid JSON tool arguments: {bad"}, "invalid JSON"),
+    ],
+)
+async def test_tool_executor_returns_error_on_invalid_argument_types(tmp_path, tool, args, match):
+    ex = ToolExecutor(out_dir=tmp_path / "out")
+    out, is_err = await ex.execute(tool, args, "t1_0")
+    assert is_err is True
+    assert match in out
 
 
 async def test_agent_records_compaction_in_session_log(tmp_path):
