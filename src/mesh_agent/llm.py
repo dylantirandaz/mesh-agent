@@ -1,19 +1,15 @@
 from __future__ import annotations
 
-import ast
 import asyncio
 import json
 import random
-import re
 import time
 import urllib.error
 import urllib.request
 import uuid
-from typing import Any, Protocol
+from typing import Any
 
 
-_FENCED_RE = re.compile(r"```(?:json|tool_call)?\s*(\{.*?\})\s*```", re.DOTALL)
-_TRAIL_RE = re.compile(r",\s*([}\]])")
 _RETRYABLE_HTTP = {429, 500, 502, 503, 504, 529}
 _GOOGLE_THINKING_LEVELS = {
     "minimal": "MINIMAL",
@@ -23,10 +19,6 @@ _GOOGLE_THINKING_LEVELS = {
     "xhigh": "HIGH",
     "max": "HIGH",
 }
-
-
-class LLMClient(Protocol):
-    async def complete(self, history: list[dict[str, Any]]) -> dict[str, Any]: ...
 
 
 def _is_number(value: Any) -> bool:
@@ -65,8 +57,7 @@ def build_usage(
     return usage
 
 
-def repair_tool_args(raw: Any) -> dict[str, Any]:
-    """Recover a dict from malformed JSON tool arguments emitted by some providers."""
+def parse_tool_args(raw: Any) -> dict[str, Any]:
     if isinstance(raw, dict):
         return raw
     text = str(raw or "{}").strip()
@@ -76,25 +67,18 @@ def repair_tool_args(raw: Any) -> dict[str, Any]:
             return obj
     except ValueError:
         pass
-    m = _FENCED_RE.search(text)
-    cand = m.group(1) if m else text
-    s, e = cand.find("{"), cand.rfind("}")
+    s, e = text.find("{"), text.rfind("}")
     if s != -1 and e > s:
-        cand = cand[s : e + 1]
-    cleaned = _TRAIL_RE.sub(r"\1", cand)
-    for loader in (json.loads, ast.literal_eval):
         try:
-            obj = loader(cleaned)
+            obj = json.loads(text[s : e + 1])
             if isinstance(obj, dict):
                 return obj
-        except (ValueError, SyntaxError):
+        except ValueError:
             pass
     return {"command": text}
 
 
 class ProxyLLM:
-    """Multi-provider HTTP client supporting OpenRouter, OpenAI, Anthropic, Tinker, and Google."""
-
     def __init__(
         self,
         cfg: dict[str, Any],
@@ -128,8 +112,7 @@ class ProxyLLM:
             )
             try:
                 with urllib.request.urlopen(req, timeout=240) as resp:
-                    raw = resp.read().decode("utf-8", errors="replace")
-                    return json.loads(raw)
+                    return json.loads(resp.read().decode("utf-8", errors="replace"))
             except urllib.error.HTTPError as exc:
                 body = ""
                 try:
@@ -191,7 +174,6 @@ class ProxyLLM:
             }
             for t in self.tools
         ]
-        # Anthropic/Gemini routes behind OpenRouter benefit from explicit cache breakpoints.
         if any(k in self.model.lower() for k in ("claude", "anthropic", "gemini")):
             if tools_payload:
                 tools_payload[-1]["cache_control"] = {"type": "ephemeral"}
@@ -233,7 +215,6 @@ class ProxyLLM:
         c_det = u.get("completion_tokens_details") or {}
         cached = int(p_det.get("cached_tokens") or u.get("cache_read_input_tokens") or 0)
         cache_write = int(p_det.get("cache_write_tokens") or u.get("cache_creation_input_tokens") or 0)
-        reasoning_tok = int(c_det.get("reasoning_tokens") or 0)
         p_tok = int(u.get("prompt_tokens") or 0)
         usage = build_usage(
             max(0, p_tok - cached - cache_write),
@@ -241,13 +222,13 @@ class ProxyLLM:
             int(u.get("completion_tokens") or 0),
             u.get("cost"),
             cache_write_tok=cache_write,
-            reasoning_tok=reasoning_tok,
+            reasoning_tok=int(c_det.get("reasoning_tokens") or 0),
         )
         calls = [
             {
                 "id": tc.get("id") or f"tc_{i}",
                 "name": (tc.get("function") or {}).get("name") or "",
-                "arguments": repair_tool_args((tc.get("function") or {}).get("arguments")),
+                "arguments": parse_tool_args((tc.get("function") or {}).get("arguments")),
             }
             for i, tc in enumerate(msg.get("tool_calls") or [])
         ]
@@ -323,13 +304,11 @@ class ProxyLLM:
             {"x-api-key": self.api_key, "anthropic-version": "2023-06-01"},
             body,
         )
-        content_blocks = raw.get("content") or []
-        texts, thinks, calls = [], [], []
-        preserved_blocks: list[dict[str, Any]] = []
-        for i, b in enumerate(content_blocks):
+        texts, thinks, calls, preserved = [], [], [], []
+        for i, b in enumerate(raw.get("content") or []):
             btype = b.get("type")
             if btype in ("thinking", "redacted_thinking", "text", "tool_use"):
-                preserved_blocks.append(b)
+                preserved.append(b)
             if btype == "text":
                 texts.append(b.get("text") or "")
             elif btype == "thinking":
@@ -339,7 +318,7 @@ class ProxyLLM:
                     {
                         "id": b.get("id") or f"tu_{i}",
                         "name": b.get("name") or "",
-                        "arguments": repair_tool_args(b.get("input")),
+                        "arguments": parse_tool_args(b.get("input")),
                     }
                 )
         u = raw.get("usage") or {}
@@ -356,7 +335,7 @@ class ProxyLLM:
         return {
             "text": "\n".join(texts) or None,
             "reasoning": "\n".join(thinks) or None,
-            "anthropic_blocks": preserved_blocks or None,
+            "anthropic_blocks": preserved or None,
             "tool_calls": calls,
             "usage": usage,
             "stop_reason": stop_reason,
@@ -426,34 +405,31 @@ class ProxyLLM:
                     {
                         "id": item.get("call_id") or item.get("id") or f"fc_{i}",
                         "name": item.get("name") or "",
-                        "arguments": repair_tool_args(item.get("arguments")),
+                        "arguments": parse_tool_args(item.get("arguments")),
                     }
                 )
         u = raw.get("usage") or {}
         cached = int((u.get("input_tokens_details") or {}).get("cached_tokens") or 0)
-        reasoning_tok = int((u.get("output_tokens_details") or {}).get("reasoning_tokens") or 0)
         in_tot = int(u.get("input_tokens") or 0)
         usage = build_usage(
             max(0, in_tot - cached),
             cached,
             int(u.get("output_tokens") or 0),
             u.get("cost"),
-            reasoning_tok=reasoning_tok,
+            reasoning_tok=int((u.get("output_tokens_details") or {}).get("reasoning_tokens") or 0),
         )
         status = raw.get("status")
         incomplete_reason = (raw.get("incomplete_details") or {}).get("reason")
-        truncated = status == "incomplete" and incomplete_reason == "max_output_tokens"
         api_error = None
         if status == "failed":
-            err_obj = raw.get("error") or {}
-            api_error = str(err_obj.get("message") or "OpenAI response failed")
+            api_error = str((raw.get("error") or {}).get("message") or "OpenAI response failed")
         return {
             "text": "\n".join(texts) or None,
             "reasoning": "\n".join(thinks) or None,
             "tool_calls": calls,
             "usage": usage,
             "stop_reason": incomplete_reason or status,
-            "truncated": truncated,
+            "truncated": status == "incomplete" and incomplete_reason == "max_output_tokens",
             "api_error": api_error,
         }
 
@@ -495,8 +471,10 @@ class ProxyLLM:
         if self.effort == "off":
             gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
         elif self.effort is not None:
-            level = _GOOGLE_THINKING_LEVELS.get(self.effort, "HIGH")
-            gen_cfg["thinkingConfig"] = {"includeThoughts": True, "thinkingLevel": level}
+            gen_cfg["thinkingConfig"] = {
+                "includeThoughts": True,
+                "thinkingLevel": _GOOGLE_THINKING_LEVELS.get(self.effort, "HIGH"),
+            }
 
         body: dict[str, Any] = {
             "systemInstruction": {"parts": [{"text": "\n\n".join(sys_parts)}]},
@@ -535,17 +513,16 @@ class ProxyLLM:
                 texts.append(p["text"])
             elif p.get("functionCall"):
                 fc = p["functionCall"]
-                calls.append({"id": f"gc_{i}", "name": fc.get("name") or "", "arguments": repair_tool_args(fc.get("args"))})
+                calls.append({"id": f"gc_{i}", "name": fc.get("name") or "", "arguments": parse_tool_args(fc.get("args"))})
         u = raw.get("usageMetadata") or {}
         cached = int(u.get("cachedContentTokenCount") or 0)
         p_tok = int(u.get("promptTokenCount") or 0)
-        thoughts_tok = int(u.get("thoughtsTokenCount") or 0)
         usage = build_usage(
             max(0, p_tok - cached),
             cached,
             int(u.get("candidatesTokenCount") or 0),
             None,
-            reasoning_tok=thoughts_tok,
+            reasoning_tok=int(u.get("thoughtsTokenCount") or 0),
         )
         finish_reason = cand.get("finishReason")
         return {

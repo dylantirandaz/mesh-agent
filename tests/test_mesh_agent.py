@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import io
 import json
 from pathlib import Path
@@ -8,9 +9,8 @@ import sys
 import pytest
 
 from mesh_agent import __version__
-from mesh_agent.agent import MeshAgent
-from mesh_agent.events import EventEmitter
-from mesh_agent.llm import ProxyLLM, build_usage, repair_tool_args
+from mesh_agent.agent import MeshAgent, write_ndjson
+from mesh_agent.llm import ProxyLLM, build_usage, parse_tool_args
 from mesh_agent.tools import MESH_TOOL_DEFS, ToolExecutor
 
 
@@ -24,14 +24,6 @@ class FakeLLM:
         return self.responses.pop(0)
 
 
-class MemorySink:
-    def __init__(self):
-        self.events = []
-
-    async def emit(self, event):
-        self.events.append(event)
-
-
 def test_build_usage_omits_cost_when_provider_returns_none():
     usage = build_usage(100, 50, 25, None)
     assert usage == {"input": 100, "cacheRead": 50, "output": 25}
@@ -39,24 +31,25 @@ def test_build_usage_omits_cost_when_provider_returns_none():
 
 
 def test_build_usage_preserves_provider_scalar_and_dict_costs():
-    scalar = build_usage(100, 50, 25, 0.0125)
-    assert scalar["cost"] == {"total": 0.0125}
-
-    detailed = build_usage(100, 50, 25, {"total": 0.02, "input": 0.01, "output": 0.01})
-    assert detailed["cost"] == {"total": 0.02, "input": 0.01, "output": 0.01}
+    assert build_usage(100, 50, 25, 0.0125)["cost"] == {"total": 0.0125}
+    assert build_usage(100, 50, 25, {"total": 0.02, "input": 0.01, "output": 0.01})["cost"] == {
+        "total": 0.02,
+        "input": 0.01,
+        "output": 0.01,
+    }
 
 
 @pytest.mark.parametrize(
     "raw,expected",
     [
         ({"command": "ls"}, {"command": "ls"}),
-        ('{"command": "id",}', {"command": "id"}),
+        ('{"command": "id"}', {"command": "id"}),
         ('```json\n{"path": "/etc/hosts"}\n```', {"path": "/etc/hosts"}),
         ("not json", {"command": "not json"}),
     ],
 )
-def test_repair_tool_args(raw, expected):
-    assert repair_tool_args(raw) == expected
+def test_parse_tool_args(raw, expected):
+    assert parse_tool_args(raw) == expected
 
 
 @pytest.mark.parametrize(
@@ -106,7 +99,6 @@ async def test_anthropic_and_tinker_send_effort_preserve_thinking_and_detect_cut
     assert "cost" not in resp["usage"]
     assert resp["anthropic_blocks"][0]["signature"] == "sig_abc"
 
-    # Next turn replays preserved thinking blocks verbatim.
     await llm.complete([
         {"role": "system", "text": "sys"},
         {"role": "user", "text": "go"},
@@ -228,15 +220,14 @@ async def test_agent_emits_error_on_output_limit_cutoff_and_keeps_append_only_se
             "truncated": True,
         }
     ])
-    sink = MemorySink()
+    events = []
     sessions = tmp_path / "sessions"
-    agent = MeshAgent(llm=llm, emitter=sink, session_dir=sessions)
+    agent = MeshAgent(llm=llm, emit=events.append, session_dir=sessions)
 
     await agent.run("solve task", asyncio.Event())
 
-    assert agent.had_error is True
-    assert [e["type"] for e in sink.events] == ["message", "error"]
-    assert "output token limit" in sink.events[1]["text"]
+    assert [e["type"] for e in events] == ["message", "error"]
+    assert "output token limit" in events[1]["text"]
 
     session_files = list(sessions.glob("*.jsonl"))
     assert len(session_files) == 1
@@ -244,7 +235,7 @@ async def test_agent_emits_error_on_output_limit_cutoff_and_keeps_append_only_se
     assert [r["type"] for r in records] == ["system", "user", "message", "error"]
 
 
-async def test_agent_does_not_reload_modified_session_file_and_leaves_ssh_config_untouched(tmp_path, monkeypatch):
+async def test_agent_runs_tool_without_mutating_history_or_ssh_config(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     target = tmp_path / "note.txt"
     llm = FakeLLM([
@@ -265,18 +256,15 @@ async def test_agent_does_not_reload_modified_session_file_and_leaves_ssh_config
             "truncated": False,
         },
     ])
-    sink = MemorySink()
-    agent = MeshAgent(llm=llm, emitter=sink, session_dir=tmp_path / "sessions")
+    events = []
+    agent = MeshAgent(llm=llm, emit=events.append, session_dir=tmp_path / "sessions")
 
     await agent.run("original user prompt", asyncio.Event())
 
-    assert agent.had_error is False
     assert target.read_text(encoding="utf-8") == "hi"
     assert not (tmp_path / "home" / ".ssh" / "config").exists()
-    # Second LLM call received the original system/user prompt unmodified.
     assert llm.histories[1][1]["text"] == "original user prompt"
-    # Tool output is returned cleanly without injected meter or nudge lines.
-    tool_res = next(e for e in sink.events if e["type"] == "tool_result")
+    tool_res = next(e for e in events if e["type"] == "tool_result")
     assert "[mesh]" not in tool_res["result"]
 
 
@@ -298,19 +286,15 @@ async def test_tool_executor_remote_write_leaves_no_backups(monkeypatch, tmp_pat
 
 
 async def test_tool_executor_remote_edit_does_not_corrupt_file_with_ssh_stderr(monkeypatch, tmp_path):
-    import base64
-
     written_payloads = []
 
     def fake_ssh(target, script, timeout_s=20.0):
         if 'cat "$p"' in script:
             return 0, "port=80\ndebug=true\n", "Warning: Permanently added 'web' to known hosts.\n"
-        # Extract the base64 payload from the first heredoc block.
         lines = script.splitlines()
         start = next(i + 1 for i, ln in enumerate(lines) if "<<'__MESH_B64__'" in ln)
         end = lines.index("__MESH_B64__", start)
-        b64 = "\n".join(lines[start:end]).strip()
-        written_payloads.append(base64.b64decode(b64).decode("utf-8"))
+        written_payloads.append(base64.b64decode("\n".join(lines[start:end]).strip()).decode("utf-8"))
         return 0, "", ""
 
     monkeypatch.setattr("mesh_agent.tools._ssh_run", fake_ssh)
@@ -327,7 +311,7 @@ async def test_tool_executor_remote_edit_does_not_corrupt_file_with_ssh_stderr(m
 async def test_agent_records_compaction_in_session_log(tmp_path):
     agent = MeshAgent(
         llm=FakeLLM([]),
-        emitter=MemorySink(),
+        emit=lambda _: None,
         compact_threshold_tok=1000,
         session_dir=tmp_path / "sessions",
     )
@@ -351,7 +335,6 @@ async def test_agent_records_compaction_in_session_log(tmp_path):
     assert records[0]["entries"][0]["tool_call_id"] == "c1"
     assert records[0]["entries"][0]["content"] == compacted[3]["results"][0]["content"]
 
-    # Calling manage_context again on already-compacted history logs nothing new.
     agent.manage_context(compacted)
     assert len(agent.session_file.read_text(encoding="utf-8").splitlines()) == 1
 
@@ -386,11 +369,10 @@ async def test_cli_end_event_is_not_aborted_on_model_cutoff(tmp_path, monkeypatc
     assert events[-1] == {"type": "end", "is_error": False}
 
 
-async def test_event_emitter_writes_ndjson():
+def test_write_ndjson():
     buf = io.StringIO()
-    emitter = EventEmitter(buf)
-    await emitter.emit({"type": "start"})
-    await emitter.emit({"type": "end", "is_error": False})
+    write_ndjson({"type": "start"}, buf)
+    write_ndjson({"type": "end", "is_error": False}, buf)
     assert [json.loads(line) for line in buf.getvalue().splitlines()] == [
         {"type": "start"},
         {"type": "end", "is_error": False},

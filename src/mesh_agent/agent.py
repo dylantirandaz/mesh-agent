@@ -3,37 +3,35 @@ from __future__ import annotations
 import asyncio
 from datetime import datetime, timezone
 import json
-import os
 from pathlib import Path
+import sys
 import tempfile
-import time
 import urllib.error
 import uuid
-from typing import Any
+from typing import Any, Callable, TextIO
 
-from .events import EventSink
-from .llm import LLMClient
 from .tools import ToolExecutor
 
 
-class MeshAgent:
-    """Stateless, append-only terminal coding agent loop."""
+def write_ndjson(event: dict[str, Any], stream: TextIO | None = None) -> None:
+    target = stream if stream is not None else sys.stdout
+    target.write(json.dumps(event, ensure_ascii=False) + "\n")
+    target.flush()
 
+
+class MeshAgent:
     def __init__(
         self,
         *,
-        llm: LLMClient,
-        emitter: EventSink,
+        llm: Any,
+        emit: Callable[[dict[str, Any]], None] = write_ndjson,
         output_cap: int = 16384,
-        timeout_budget_sec: float = 0.0,
         compact_threshold_tok: int = 180_000,
         session_dir: Path | None = None,
-        out_dir: Path | None = None,
     ) -> None:
         self.llm = llm
-        self.emitter = emitter
+        self.emit = emit
         self.output_cap = max(4096, int(output_cap))
-        self.timeout_budget_sec = max(0.0, float(timeout_budget_sec))
         self.compact_threshold_tok = compact_threshold_tok
 
         self.session_dir = session_dir or Path(tempfile.mkdtemp(prefix="mesh-session-"))
@@ -41,20 +39,10 @@ class MeshAgent:
         ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H-%M-%S-%fZ")
         self.session_file = self.session_dir / f"{ts}_{uuid.uuid4().hex[:8]}.jsonl"
 
-        self.out_dir = out_dir or (self.session_dir / "outputs")
-        self.out_dir.mkdir(parents=True, exist_ok=True)
-
-        self.tools = ToolExecutor(
-            out_dir=self.out_dir,
-            output_cap=self.output_cap,
-            env_provider=self._build_env,
-        )
-
-        self.started_at = time.monotonic()
+        self.out_dir = self.session_dir / "outputs"
+        self.tools = ToolExecutor(out_dir=self.out_dir, output_cap=self.output_cap)
         self.turn = 0
-        self.tool_call_count = 0
         self.last_ctx_tok = 0
-        self.had_error = False
 
     def system_prompt(self) -> str:
         return (
@@ -67,11 +55,6 @@ class MeshAgent:
             "Reply directly without a tool call when finished."
         )
 
-    def _build_env(self) -> dict[str, str]:
-        env = dict(os.environ)
-        env["MESH_OUT_DIR"] = str(self.out_dir)
-        return env
-
     def _record_session(self, entry: dict[str, Any]) -> None:
         record = {
             "timestamp": datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
@@ -80,6 +63,11 @@ class MeshAgent:
         with self.session_file.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(record, ensure_ascii=False) + "\n")
             fh.flush()
+
+    def _emit_error(self, text: str) -> None:
+        event = {"type": "error", "text": text}
+        self._record_session(event)
+        self.emit(event)
 
     def manage_context(self, history: list[dict[str, Any]]) -> list[dict[str, Any]]:
         if self.last_ctx_tok < self.compact_threshold_tok or len(history) <= 10:
@@ -122,17 +110,12 @@ class MeshAgent:
         for _ in range(max_turns):
             if stop_event.is_set():
                 break
-            if self.timeout_budget_sec > 0 and (time.monotonic() - self.started_at) >= self.timeout_budget_sec:
-                break
             history = self.manage_context(history)
             self.turn += 1
             try:
                 resp = await self.llm.complete(history)
             except (urllib.error.URLError, TimeoutError, ValueError, RuntimeError) as exc:
-                self.had_error = True
-                err_text = f"Model request failed: {exc}"
-                self._record_session({"type": "error", "text": err_text})
-                await self.emitter.emit({"type": "error", "text": err_text})
+                self._emit_error(f"Model request failed: {exc}")
                 break
 
             u = resp.get("usage") or {}
@@ -145,20 +128,13 @@ class MeshAgent:
                 "usage": u,
             }
             self._record_session({**msg_event, "stop_reason": resp.get("stop_reason")})
-            await self.emitter.emit(msg_event)
+            self.emit(msg_event)
 
             if resp.get("api_error"):
-                self.had_error = True
-                err_text = str(resp["api_error"])
-                self._record_session({"type": "error", "text": err_text})
-                await self.emitter.emit({"type": "error", "text": err_text})
+                self._emit_error(str(resp["api_error"]))
                 break
-
             if resp.get("truncated"):
-                self.had_error = True
-                err_text = "Model reached its output token limit"
-                self._record_session({"type": "error", "text": err_text})
-                await self.emitter.emit({"type": "error", "text": err_text})
+                self._emit_error("Model reached its output token limit")
                 break
 
             tcs = resp.get("tool_calls") or []
@@ -174,22 +150,16 @@ class MeshAgent:
                 break
 
             async def run_one(idx: int, tc: dict[str, Any]) -> dict[str, Any]:
-                self.tool_call_count += 1
                 tname = (tc.get("name") or "bash").strip() or "bash"
                 args = tc.get("arguments") or {}
-                emit_args = dict(args)
-                if tname == "bash":
-                    cmd = str(args.get("command") or args.get("cmd") or args.get("script") or "")
-                    to_s = int(args.get("timeout_s") or args.get("timeout") or args.get("timeout_sec") or 120)
-                    emit_args = {"command": cmd, "timeout_s": to_s}
                 call_event = {
                     "type": "tool_call",
                     "tool_call_id": tc["id"],
                     "tool_name": tname,
-                    "arguments": emit_args,
+                    "arguments": args,
                 }
                 self._record_session(call_event)
-                await self.emitter.emit(call_event)
+                self.emit(call_event)
                 out_txt, is_err = await self.tools.execute(tname, args, f"t{self.turn}_{idx}")
                 res_event = {
                     "type": "tool_result",
@@ -199,7 +169,7 @@ class MeshAgent:
                     "is_error": is_err,
                 }
                 self._record_session(res_event)
-                await self.emitter.emit(res_event)
+                self.emit(res_event)
                 return {"id": tc["id"], "name": tname, "content": out_txt, "is_error": is_err}
 
             results = await asyncio.gather(*(run_one(i, tc) for i, tc in enumerate(tcs)))

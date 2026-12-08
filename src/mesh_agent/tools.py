@@ -1,8 +1,7 @@
 from __future__ import annotations
 
-import ast
 import asyncio
-import json
+import base64
 import os
 from pathlib import Path
 import shlex
@@ -10,7 +9,7 @@ import signal
 import stat
 import subprocess
 import tempfile
-from typing import Any, Callable
+from typing import Any
 
 
 MESH_TOOL_DEFS: list[dict[str, Any]] = [
@@ -99,19 +98,10 @@ def _ssh_run(target: str, script: str, timeout_s: float = 20.0) -> tuple[int, st
 
 
 class ToolExecutor:
-    """Executes bash, read, edit, and write locally or over SSH with lossless output spilling."""
-
-    def __init__(
-        self,
-        *,
-        out_dir: Path | None = None,
-        output_cap: int = 16384,
-        env_provider: Callable[[], dict[str, str]] | None = None,
-    ) -> None:
+    def __init__(self, *, out_dir: Path | None = None, output_cap: int = 16384) -> None:
         self.out_dir = out_dir or Path(tempfile.mkdtemp(prefix="mesh-out-"))
         self.out_dir.mkdir(parents=True, exist_ok=True)
         self.output_cap = max(4096, int(output_cap))
-        self.env_provider = env_provider
 
     def spill_if_needed(self, text: str, tag: str) -> str:
         raw = text.encode("utf-8", errors="replace")
@@ -126,70 +116,34 @@ class ToolExecutor:
         return f"{head}\n\n... [spilled {len(raw)} bytes / {lines} lines to {spill_file}] ...\n\n{tail}"
 
     @staticmethod
-    def _validate_staged_local(path: Path, tmp_name: str, data: bytes) -> str | None:
-        ext = path.suffix.lower()
-        if ext == ".json":
+    def _write_bytes(path_str: str, data: bytes, target: str | None) -> str | None:
+        if target is None:
+            path = Path(path_str)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            st = path.stat() if path.exists() else None
+            fd, tmp_name = tempfile.mkstemp(prefix=".mesh-tmp-", dir=str(path.parent))
             try:
-                json.loads(data.decode("utf-8"))
+                with os.fdopen(fd, "wb") as f:
+                    f.write(data)
+                if st is not None:
+                    os.chmod(tmp_name, stat.S_IMODE(st.st_mode))
+                    if hasattr(os, "chown"):
+                        try:
+                            os.chown(tmp_name, st.st_uid, st.st_gid)
+                        except OSError:
+                            pass
+                os.replace(tmp_name, path)
+                return None
             except Exception as exc:
-                return f"JSON syntax check failed: {exc}"
-        elif ext == ".py":
-            try:
-                ast.parse(data.decode("utf-8"), filename=str(path))
-            except SyntaxError as exc:
-                return f"Python syntax check failed (line {exc.lineno}): {exc.msg}"
-        elif ext == ".php":
-            try:
-                proc = subprocess.run(["php", "-l", tmp_name], capture_output=True, text=True, timeout=10)
-                if proc.returncode != 0:
-                    return f"PHP syntax check failed: {(proc.stdout or proc.stderr).strip()[:300]}"
-            except FileNotFoundError:
-                pass
-        elif ext == ".rb":
-            try:
-                proc = subprocess.run(["ruby", "-c", tmp_name], capture_output=True, text=True, timeout=10)
-                if proc.returncode != 0:
-                    return f"Ruby syntax check failed: {(proc.stdout or proc.stderr).strip()[:300]}"
-            except FileNotFoundError:
-                pass
-        return None
-
-    @staticmethod
-    def _atomic_write_local(path: Path, data: bytes) -> None:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        st = path.stat() if path.exists() else None
-        fd, tmp_name = tempfile.mkstemp(prefix=".mesh-tmp-", dir=str(path.parent))
-        try:
-            with os.fdopen(fd, "wb") as f:
-                f.write(data)
-            syn_err = ToolExecutor._validate_staged_local(path, tmp_name, data)
-            if syn_err:
-                raise ValueError(syn_err)
-            if st is not None:
-                os.chmod(tmp_name, stat.S_IMODE(st.st_mode))
-                if hasattr(os, "chown"):
-                    try:
-                        os.chown(tmp_name, st.st_uid, st.st_gid)
-                    except OSError:
-                        pass
-            os.replace(tmp_name, path)
-        except Exception:
-            try:
-                os.unlink(tmp_name)
-            except OSError:
-                pass
-            raise
-
-    @staticmethod
-    def _atomic_write_remote(target: str, path_str: str, data: bytes) -> tuple[bool, str]:
-        """Stage, syntax-check, and atomically replace a file over SSH without leaving backups."""
-        import base64
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
+                return str(exc)
 
         b64 = base64.b64encode(data).decode("ascii")
-        qp = shlex.quote(path_str)
-        ext = Path(path_str).suffix.lower()
         script = (
-            f"p={qp}\n"
+            f"p={shlex.quote(path_str)}\n"
             'dir=$(dirname "$p")\n'
             'mkdir -p "$dir" || exit 1\n'
             'tmp="${dir}/.mesh-tmp.$$"\n'
@@ -205,16 +159,6 @@ class ToolExecutor:
             "else\n"
             "  echo 'neither base64 nor python3 available on remote host' >&2; exit 1\n"
             "fi\n"
-        )
-        if ext == ".php":
-            script += 'if command -v php >/dev/null 2>&1; then php -l "$tmp" >/dev/null || { php -l "$tmp"; exit 2; }; fi\n'
-        elif ext == ".py":
-            script += 'if command -v python3 >/dev/null 2>&1; then python3 -m py_compile "$tmp" || exit 2; fi\n'
-        elif ext == ".rb":
-            script += 'if command -v ruby >/dev/null 2>&1; then ruby -c "$tmp" >/dev/null || { ruby -c "$tmp"; exit 2; }; fi\n'
-        elif ext == ".json":
-            script += 'if command -v python3 >/dev/null 2>&1; then python3 -c \'import json,sys; json.load(open(sys.argv[1]))\' "$tmp" || exit 2; fi\n'
-        script += (
             'if [ -e "$p" ]; then\n'
             '  chmod --reference="$p" "$tmp" 2>/dev/null || true\n'
             '  chown --reference="$p" "$tmp" 2>/dev/null || true\n'
@@ -224,18 +168,17 @@ class ToolExecutor:
         rc, out, err = _ssh_run(target, script, timeout_s=25.0)
         if rc != 0:
             detail = f"{out.strip()}\n{err.strip()}".strip() if (out.strip() and err.strip()) else (out.strip() or err.strip())
-            return False, (detail or f"remote atomic write failed (rc={rc})")
-        return True, ""
+            return detail or f"remote write failed (rc={rc})"
+        return None
 
     async def exec_bash(self, command: str, timeout_s: int, tag: str) -> tuple[str, bool]:
         if not command.strip():
             return "error: empty command", True
         to_s = max(1, min(600, int(timeout_s or 120)))
-        env = self.env_provider() if self.env_provider is not None else dict(os.environ)
         kwargs: dict[str, Any] = {
             "stdout": asyncio.subprocess.PIPE,
             "stderr": asyncio.subprocess.STDOUT,
-            "env": env,
+            "env": {**os.environ, "MESH_OUT_DIR": str(self.out_dir)},
         }
         if os.name == "posix":
             kwargs["start_new_session"] = True
@@ -291,10 +234,9 @@ class ToolExecutor:
             hdr = f"[{path_str}: lines {off}-{min(total, off + len(chunk) - 1)} of {total}]"
             return self.spill_if_needed(hdr + "\n" + "\n".join(numbered), tag), False
 
-        qp = shlex.quote(path_str)
         end = off + lim - 1
         script = (
-            f"p={qp}\n"
+            f"p={shlex.quote(path_str)}\n"
             'if [ ! -f "$p" ]; then echo "__MESH_ERR__: file not found: $p"; exit 1; fi\n'
             'tot=$(wc -l < "$p" 2>/dev/null || echo 0)\n'
             'echo "__MESH_TOTAL__ $tot"\n'
@@ -305,8 +247,7 @@ class ToolExecutor:
             detail = (out if out.startswith("__MESH_ERR__:") else (err or out)).replace("__MESH_ERR__:", "").strip()
             return f"error reading {target}:{path_str}: {detail}", True
         lines = out.splitlines()
-        total = "?"
-        body = lines
+        total, body = "?", lines
         if lines and lines[0].startswith("__MESH_TOTAL__ "):
             total = lines[0].split(" ", 1)[1].strip()
             body = lines[1:]
@@ -330,9 +271,8 @@ class ToolExecutor:
                 return f"error reading {path_str}: {exc}", True
             label = path_str
         else:
-            qp = shlex.quote(path_str)
             script = (
-                f"p={qp}\n"
+                f"p={shlex.quote(path_str)}\n"
                 'if [ ! -f "$p" ]; then echo "__MESH_ERR__: file not found: $p"; exit 1; fi\n'
                 'cat "$p"\n'
             )
@@ -350,15 +290,9 @@ class ToolExecutor:
 
         updated = content.replace(old_text, new_text, 1)
         out_bytes = updated.encode("utf-8")
-        if target is None:
-            try:
-                self._atomic_write_local(Path(path_str), out_bytes)
-            except Exception as exc:
-                return f"edit error ({label}): {exc}", True
-        else:
-            ok, werr = self._atomic_write_remote(target, path_str, out_bytes)
-            if not ok:
-                return f"edit error ({label}): {werr}", True
+        err_msg = self._write_bytes(path_str, out_bytes, target)
+        if err_msg:
+            return f"edit error ({label}): {err_msg}", True
 
         idx = updated.find(new_text)
         start_ln = updated[:idx].count("\n") + 1
@@ -371,36 +305,39 @@ class ToolExecutor:
         target = host.strip() if host and str(host).strip() else None
         out_bytes = content.encode("utf-8")
         label = path_str if target is None else f"{target}:{path_str}"
-        if target is None:
-            try:
-                self._atomic_write_local(Path(path_str), out_bytes)
-            except Exception as exc:
-                return f"write error ({label}): {exc}", True
-        else:
-            ok, werr = self._atomic_write_remote(target, path_str, out_bytes)
-            if not ok:
-                return f"write error ({label}): {werr}", True
+        err_msg = self._write_bytes(path_str, out_bytes, target)
+        if err_msg:
+            return f"write error ({label}): {err_msg}", True
         return f"Wrote {label} atomically ({len(out_bytes)} bytes, {content.count(chr(10)) + 1} lines).", False
 
     async def execute(self, tool_name: str, args: dict[str, Any], tag: str) -> tuple[str, bool]:
         name = (tool_name or "bash").strip().lower()
         if name == "read":
-            path = str(args.get("path") or args.get("file_path") or "")
-            offset = int(args.get("offset") or 1)
-            limit = int(args.get("limit") or 200)
-            host = args.get("host")
-            return await asyncio.to_thread(self._exec_read_sync, path, offset, limit, host, tag)
+            return await asyncio.to_thread(
+                self._exec_read_sync,
+                str(args.get("path") or ""),
+                int(args.get("offset") or 1),
+                int(args.get("limit") or 200),
+                args.get("host"),
+                tag,
+            )
         if name == "edit":
-            path = str(args.get("path") or args.get("file_path") or "")
-            old_t = str(args.get("old_text") if "old_text" in args else args.get("oldText") if "oldText" in args else args.get("old_string", ""))
-            new_t = str(args.get("new_text") if "new_text" in args else args.get("newText") if "newText" in args else args.get("new_string", ""))
-            host = args.get("host")
-            return await asyncio.to_thread(self._exec_edit_sync, path, old_t, new_t, host)
+            return await asyncio.to_thread(
+                self._exec_edit_sync,
+                str(args.get("path") or ""),
+                str(args.get("old_text") or ""),
+                str(args.get("new_text") or ""),
+                args.get("host"),
+            )
         if name == "write":
-            path = str(args.get("path") or args.get("file_path") or "")
-            content = str(args.get("content") if "content" in args else args.get("text", ""))
-            host = args.get("host")
-            return await asyncio.to_thread(self._exec_write_sync, path, content, host)
-        cmd = str(args.get("command") or args.get("cmd") or args.get("script") or "")
-        to_s = int(args.get("timeout_s") or args.get("timeout") or args.get("timeout_sec") or 120)
-        return await self.exec_bash(cmd, to_s, tag)
+            return await asyncio.to_thread(
+                self._exec_write_sync,
+                str(args.get("path") or ""),
+                str(args.get("content") or ""),
+                args.get("host"),
+            )
+        return await self.exec_bash(
+            str(args.get("command") or ""),
+            int(args.get("timeout_s") or 120),
+            tag,
+        )
