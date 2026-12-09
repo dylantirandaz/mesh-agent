@@ -82,6 +82,14 @@ class HTTPStatusError(RuntimeError):
     def __init__(self, status: int, body: str) -> None:
         super().__init__(f"HTTP {status}: {body}")
         self.status = status
+        self.body = body
+
+    @property
+    def is_context_overflow(self) -> bool:
+        if self.status == 413:
+            return True
+        text = self.body.lower()
+        return self.status == 400 and any(k in text for k in ("too long", "context", "too many tokens", "token limit"))
 
 
 class ProxyLLM:

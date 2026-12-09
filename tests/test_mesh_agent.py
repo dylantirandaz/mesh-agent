@@ -389,7 +389,8 @@ async def test_agent_kills_in_flight_bash_on_stop_event(tmp_path, monkeypatch):
         "truncated": False,
     }])
     stop = asyncio.Event()
-    agent = MeshAgent(llm=llm, emit=lambda _: None, session_dir=tmp_path / "sessions")
+    events = []
+    agent = MeshAgent(llm=llm, emit=events.append, session_dir=tmp_path / "sessions")
 
     async def trigger_stop():
         await asyncio.sleep(0.2)
@@ -400,6 +401,9 @@ async def test_agent_kills_in_flight_bash_on_stop_event(tmp_path, monkeypatch):
     await stopper
     assert len(spawned) == 1
     assert await asyncio.wait_for(spawned[0].wait(), timeout=2.0) != 0
+    assert [e["type"] for e in events] == ["message", "tool_call", "tool_result"]
+    assert events[-1]["is_error"] is True
+    assert "cancelled" in events[-1]["result"]
 
 
 async def test_agent_emits_error_when_max_turns_exhausted(tmp_path):
@@ -515,6 +519,40 @@ async def test_agent_retries_once_with_forced_compaction_on_400_overflow(tmp_pat
     assert calls == 3
     assert [e["type"] for e in events] == ["message", "tool_call", "tool_result", "message"]
     assert events[-1]["text"] == "recovered"
+    assert (agent.out_dir / "ctx_3_0.txt").is_file()
+    session_types = [json.loads(ln)["type"] for ln in agent.session_file.read_text(encoding="utf-8").splitlines()]
+    assert "compaction" in session_types
+
+
+async def test_agent_does_not_compact_or_retry_on_non_overflow_400(tmp_path):
+    big_file = tmp_path / "big.txt"
+    big_file.write_text("A" * 3000, encoding="utf-8")
+    calls = 0
+
+    class BadRequestLLM:
+        async def complete(self, history):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                return {
+                    "text": None,
+                    "reasoning": None,
+                    "tool_calls": [{"id": "c1", "name": "read", "arguments": {"path": str(big_file)}}],
+                    "usage": {"input": 100, "cacheRead": 0, "output": 10},
+                    "stop_reason": "tool_use",
+                    "truncated": False,
+                }
+            raise HTTPStatusError(400, "invalid model id")
+
+    events = []
+    agent = MeshAgent(llm=BadRequestLLM(), emit=events.append, session_dir=tmp_path / "sessions")
+    await agent.run("read it", asyncio.Event())
+    assert calls == 2
+    assert events[-1]["type"] == "error"
+    assert "invalid model id" in events[-1]["text"]
+    assert not list(agent.out_dir.glob("ctx_*.txt"))
+    session_types = [json.loads(ln)["type"] for ln in agent.session_file.read_text(encoding="utf-8").splitlines()]
+    assert "compaction" not in session_types
 
 
 async def test_cli_end_event_is_not_aborted_on_model_cutoff(tmp_path, monkeypatch, capsys):

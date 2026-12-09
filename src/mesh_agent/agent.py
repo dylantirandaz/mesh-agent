@@ -10,6 +10,7 @@ import urllib.error
 import uuid
 from typing import Any, Callable, TextIO
 
+from .llm import HTTPStatusError
 from .tools import ToolExecutor
 
 
@@ -118,7 +119,8 @@ class MeshAgent:
             try:
                 resp = await self.llm.complete(history)
             except (urllib.error.URLError, TimeoutError, ValueError, RuntimeError) as exc:
-                shrunk = self.manage_context(history, force=True) if getattr(exc, "status", None) in (400, 413) else history
+                overflow = isinstance(exc, HTTPStatusError) and exc.is_context_overflow
+                shrunk = self.manage_context(history, force=True) if overflow else history
                 if shrunk is history:
                     self._emit_error(f"Model request failed: {exc}")
                     break
@@ -171,7 +173,11 @@ class MeshAgent:
                 }
                 self._record_session(call_event)
                 self.emit(call_event)
-                out_txt, is_err = await self.tools.execute(tname, args, f"t{self.turn}_{idx}")
+                cancelled = False
+                try:
+                    out_txt, is_err = await self.tools.execute(tname, args, f"t{self.turn}_{idx}")
+                except asyncio.CancelledError:
+                    cancelled, out_txt, is_err = True, "[cancelled: agent stopped]", True
                 res_event = {
                     "type": "tool_result",
                     "tool_call_id": tc["id"],
@@ -181,13 +187,14 @@ class MeshAgent:
                 }
                 self._record_session(res_event)
                 self.emit(res_event)
+                if cancelled:
+                    raise asyncio.CancelledError
                 return {"id": tc["id"], "name": tname, "content": out_txt, "is_error": is_err}
 
-            tool_task = asyncio.ensure_future(asyncio.gather(*(run_one(i, tc) for i, tc in enumerate(tcs))))
-            stop_task = asyncio.ensure_future(stop_event.wait())
+            tool_task = asyncio.gather(*(run_one(i, tc) for i, tc in enumerate(tcs)))
+            stop_task = asyncio.create_task(stop_event.wait())
             await asyncio.wait({tool_task, stop_task}, return_when=asyncio.FIRST_COMPLETED)
-            if not stop_task.done():
-                stop_task.cancel()
+            stop_task.cancel()
             if not tool_task.done():
                 tool_task.cancel()
                 await asyncio.gather(tool_task, return_exceptions=True)
