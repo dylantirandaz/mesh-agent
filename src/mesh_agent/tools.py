@@ -324,7 +324,7 @@ class ToolExecutor:
     async def execute(self, tool_name: str, args: dict[str, Any], tag: str) -> tuple[str, bool]:
         if "_parse_error" in args:
             return f"error: {args['_parse_error']}", True
-        name = (tool_name or "bash").strip().lower()
+        name = (tool_name or "").strip().lower()
         try:
             if name == "read":
                 return await asyncio.to_thread(
@@ -350,10 +350,12 @@ class ToolExecutor:
                     str(args.get("content") or ""),
                     args.get("host"),
                 )
-            return await self.exec_bash(
-                str(args.get("command") or ""),
-                self._parse_int(args.get("timeout_s"), 120, "timeout_s"),
-                tag,
-            )
+            if name == "bash":
+                return await self.exec_bash(
+                    str(args.get("command") or ""),
+                    self._parse_int(args.get("timeout_s"), 120, "timeout_s"),
+                    tag,
+                )
+            return f"error: unknown tool {tool_name!r} (available: bash, read, edit, write)", True
         except ValueError as exc:
             return f"error: {exc}", True

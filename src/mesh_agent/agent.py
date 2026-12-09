@@ -150,7 +150,7 @@ class MeshAgent:
                 break
 
             async def run_one(idx: int, tc: dict[str, Any]) -> dict[str, Any]:
-                tname = (tc.get("name") or "bash").strip() or "bash"
+                tname = (tc.get("name") or "").strip()
                 args = tc.get("arguments") or {}
                 call_event = {
                     "type": "tool_call",

@@ -326,6 +326,15 @@ async def test_tool_executor_returns_error_on_invalid_argument_types(tmp_path, t
     assert match in out
 
 
+@pytest.mark.parametrize("tool", ["grep", "run_shell", ""])
+async def test_tool_executor_rejects_unknown_tool_names(tmp_path, tool):
+    ex = ToolExecutor(out_dir=tmp_path / "out")
+    out, is_err = await ex.execute(tool, {"command": "echo should_not_run"}, "t1_0")
+    assert is_err is True
+    assert "unknown tool" in out
+    assert "should_not_run" not in out
+
+
 async def test_agent_records_compaction_in_session_log(tmp_path):
     agent = MeshAgent(
         llm=FakeLLM([]),
