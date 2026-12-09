@@ -274,7 +274,7 @@ async def test_tool_executor_remote_write_leaves_no_backups(monkeypatch, tmp_pat
 
     def fake_ssh(target, script, timeout_s=20.0):
         captured_scripts.append((target, script))
-        return 0, "", ""
+        return 0, b"", ""
 
     monkeypatch.setattr("mesh_agent.tools._ssh_run", fake_ssh)
     ex = ToolExecutor(out_dir=tmp_path / "out", output_cap=16384)
@@ -291,12 +291,12 @@ async def test_tool_executor_remote_edit_does_not_corrupt_file_with_ssh_stderr(m
 
     def fake_ssh(target, script, timeout_s=20.0):
         if 'cat "$p"' in script:
-            return 0, "port=80\ndebug=true\n", "Warning: Permanently added 'web' to known hosts.\n"
+            return 0, b"port=80\r\ndebug=true\r\n", "Warning: Permanently added 'web' to known hosts.\n"
         lines = script.splitlines()
         start = next(i + 1 for i, ln in enumerate(lines) if "<<'__MESH_B64__'" in ln)
         end = lines.index("__MESH_B64__", start)
-        written_payloads.append(base64.b64decode("\n".join(lines[start:end]).strip()).decode("utf-8"))
-        return 0, "", ""
+        written_payloads.append(base64.b64decode("\n".join(lines[start:end]).strip()))
+        return 0, b"", ""
 
     monkeypatch.setattr("mesh_agent.tools._ssh_run", fake_ssh)
     ex = ToolExecutor(out_dir=tmp_path / "out", output_cap=16384)
@@ -306,7 +306,24 @@ async def test_tool_executor_remote_edit_does_not_corrupt_file_with_ssh_stderr(m
         "t1_0",
     )
     assert not is_err
-    assert written_payloads == ["port=80\ndebug=false\n"]
+    assert written_payloads == [b"port=80\r\ndebug=false\r\n"]
+
+
+async def test_edit_preserves_crlf_rejects_non_utf8_and_reports_exact_lines(tmp_path):
+    ex = ToolExecutor(out_dir=tmp_path / "out")
+    f = tmp_path / "crlf.txt"
+    f.write_bytes(b"ok\r\nkeep\r\nremove_me\r\n")
+    out, is_err = await ex.execute("edit", {"path": str(f), "old_text": "remove_me", "new_text": "ok"}, "t1_0")
+    assert not is_err
+    assert "lines 3-3" in out
+    assert f.read_bytes() == b"ok\r\nkeep\r\nok\r\n"
+
+    bad = tmp_path / "bin.dat"
+    bad.write_bytes(b"\xff\xfehello")
+    out, is_err = await ex.execute("edit", {"path": str(bad), "old_text": "hello", "new_text": "x"}, "t1_1")
+    assert is_err is True
+    assert "not valid UTF-8" in out
+    assert bad.read_bytes() == b"\xff\xfehello"
 
 
 @pytest.mark.parametrize(

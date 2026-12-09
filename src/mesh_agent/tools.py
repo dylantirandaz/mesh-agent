@@ -81,20 +81,19 @@ MESH_TOOL_DEFS: list[dict[str, Any]] = [
 ]
 
 
-def _ssh_run(target: str, script: str, timeout_s: float = 20.0) -> tuple[int, str, str]:
+def _ssh_run(target: str, script: str, timeout_s: float = 20.0) -> tuple[int, bytes, str]:
     try:
         proc = subprocess.run(
             ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", target, "sh", "-s"],
-            input=script,
-            text=True,
+            input=script.encode("utf-8"),
             capture_output=True,
             timeout=timeout_s,
         )
-        return proc.returncode, proc.stdout or "", proc.stderr or ""
+        return proc.returncode, proc.stdout or b"", (proc.stderr or b"").decode("utf-8", errors="replace")
     except subprocess.TimeoutExpired:
-        return 124, "", f"ssh timeout after {timeout_s:.0f}s"
+        return 124, b"", f"ssh timeout after {timeout_s:.0f}s"
     except Exception as exc:
-        return 1, "", f"ssh error: {exc}"
+        return 1, b"", f"ssh error: {exc}"
 
 
 class ToolExecutor:
@@ -165,9 +164,11 @@ class ToolExecutor:
             'fi\n'
             'mv -f "$tmp" "$p"\n'
         )
-        rc, out, err = _ssh_run(target, script, timeout_s=25.0)
+        rc, raw_out, err = _ssh_run(target, script, timeout_s=25.0)
         if rc != 0:
-            detail = f"{out.strip()}\n{err.strip()}".strip() if (out.strip() and err.strip()) else (out.strip() or err.strip())
+            out = raw_out.decode("utf-8", errors="replace").strip()
+            err = err.strip()
+            detail = f"{out}\n{err}".strip() if (out and err) else (out or err)
             return detail or f"remote write failed (rc={rc})"
         return None
 
@@ -242,7 +243,8 @@ class ToolExecutor:
             'echo "__MESH_TOTAL__ $tot"\n'
             f'awk \'NR>={off} && NR<={end} {{printf "%5d | %s\\n", NR, $0}}\' "$p"\n'
         )
-        rc, out, err = _ssh_run(target, script, timeout_s=20.0)
+        rc, raw_out, err = _ssh_run(target, script, timeout_s=20.0)
+        out = raw_out.decode("utf-8", errors="replace")
         if rc != 0 or out.startswith("__MESH_ERR__:"):
             detail = (out if out.startswith("__MESH_ERR__:") else (err or out)).replace("__MESH_ERR__:", "").strip()
             return f"error reading {target}:{path_str}: {detail}", True
@@ -265,22 +267,28 @@ class ToolExecutor:
             p = Path(path_str)
             if not p.is_file():
                 return f"error: file not found: {path_str}", True
+            label = path_str
             try:
-                content = p.read_text(encoding="utf-8", errors="replace")
+                raw = p.read_bytes()
             except Exception as exc:
                 return f"error reading {path_str}: {exc}", True
-            label = path_str
         else:
+            label = f"{target}:{path_str}"
             script = (
                 f"p={shlex.quote(path_str)}\n"
                 'if [ ! -f "$p" ]; then echo "__MESH_ERR__: file not found: $p"; exit 1; fi\n'
                 'cat "$p"\n'
             )
-            rc, content, err = _ssh_run(target, script, timeout_s=20.0)
-            if rc != 0 or content.startswith("__MESH_ERR__:"):
-                detail = (content if content.startswith("__MESH_ERR__:") else (err or content)).replace("__MESH_ERR__:", "").strip()
-                return f"error reading {target}:{path_str}: {detail}", True
-            label = f"{target}:{path_str}"
+            rc, raw, err = _ssh_run(target, script, timeout_s=20.0)
+            if rc != 0 or raw.startswith(b"__MESH_ERR__:"):
+                msg = raw.decode("utf-8", errors="replace")
+                detail = (msg if raw.startswith(b"__MESH_ERR__:") else (err or msg)).replace("__MESH_ERR__:", "").strip()
+                return f"error reading {label}: {detail}", True
+
+        try:
+            content = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            return f"edit error ({label}): file is not valid UTF-8; use bash", True
 
         count = content.count(old_text)
         if count == 0:
@@ -288,14 +296,14 @@ class ToolExecutor:
         if count > 1:
             return f"edit error ({label}): old_text matched {count} times; provide more surrounding context so it is unique.", True
 
-        updated = content.replace(old_text, new_text, 1)
+        idx = content.find(old_text)
+        updated = content[:idx] + new_text + content[idx + len(old_text) :]
         out_bytes = updated.encode("utf-8")
         err_msg = self._write_bytes(path_str, out_bytes, target)
         if err_msg:
             return f"edit error ({label}): {err_msg}", True
 
-        idx = updated.find(new_text)
-        start_ln = updated[:idx].count("\n") + 1
+        start_ln = content[:idx].count("\n") + 1
         end_ln = start_ln + new_text.count("\n")
         return f"Edited {label} atomically (lines {start_ln}-{end_ln}, {len(out_bytes)} bytes).", False
 
