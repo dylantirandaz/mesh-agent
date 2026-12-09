@@ -326,6 +326,16 @@ async def test_edit_preserves_crlf_rejects_non_utf8_and_reports_exact_lines(tmp_
     assert bad.read_bytes() == b"\xff\xfehello"
 
 
+async def test_read_streams_window_with_total_line_count(tmp_path):
+    f = tmp_path / "lines.txt"
+    f.write_text("".join(f"line {i}\n" for i in range(1, 11)), encoding="utf-8")
+    ex = ToolExecutor(out_dir=tmp_path / "out")
+    out, is_err = await ex.execute("read", {"path": str(f), "offset": 4, "limit": 3}, "t1_0")
+    assert not is_err
+    assert "lines 4-6 of 10" in out
+    assert "    4 | line 4\n    5 | line 5\n    6 | line 6" in out
+
+
 @pytest.mark.parametrize(
     "tool,args,match",
     [

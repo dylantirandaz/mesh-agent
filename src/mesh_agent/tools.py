@@ -225,14 +225,17 @@ class ToolExecutor:
             p = Path(path_str)
             if not p.is_file():
                 return f"error: file not found: {path_str}", True
+            numbered: list[str] = []
+            total = 0
             try:
-                all_lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
+                with p.open("r", encoding="utf-8", errors="replace") as fh:
+                    for total, ln in enumerate(fh, 1):
+                        if off <= total < off + lim:
+                            clean = ln.rstrip("\r\n")
+                            numbered.append(f"{total:5d} | {clean}")
             except Exception as exc:
                 return f"error reading {path_str}: {exc}", True
-            total = len(all_lines)
-            chunk = all_lines[off - 1 : off - 1 + lim]
-            numbered = [f"{off + i:5d} | {ln}" for i, ln in enumerate(chunk)]
-            hdr = f"[{path_str}: lines {off}-{min(total, off + len(chunk) - 1)} of {total}]"
+            hdr = f"[{path_str}: lines {off}-{min(total, off + len(numbered) - 1)} of {total}]"
             return self.spill_if_needed(hdr + "\n" + "\n".join(numbered), tag), False
 
         end = off + lim - 1
