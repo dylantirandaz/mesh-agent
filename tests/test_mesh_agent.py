@@ -111,6 +111,14 @@ async def test_anthropic_and_tinker_send_effort_preserve_thinking_and_detect_cut
         "thinking": "step 1",
         "signature": "sig_abc",
     }
+    if provider == "anthropic":
+        assert sent_bodies[0]["system"][0]["cache_control"] == {"type": "ephemeral"}
+        assert sent_bodies[0]["tools"][-1]["cache_control"] == {"type": "ephemeral"}
+        assert sent_bodies[0]["messages"][-1]["content"][0]["cache_control"] == {"type": "ephemeral"}
+        assert sent_bodies[1]["messages"][-1]["content"][-1]["cache_control"] == {"type": "ephemeral"}
+    else:
+        assert isinstance(sent_bodies[0]["system"], str)
+        assert "cache_control" not in sent_bodies[0]["tools"][-1]
 
 
 @pytest.mark.parametrize(

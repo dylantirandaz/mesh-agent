@@ -287,15 +287,31 @@ class ProxyLLM:
                 )
 
         default_max = 16384 if self.provider == "tinker" else 32768
+        sys_text = "\n\n".join(sys_parts)
+        tools_payload = [
+            {"name": t["name"], "description": t["description"], "input_schema": t["parameters"]}
+            for t in self.tools
+        ]
+        system_field: Any = sys_text
+        if self.provider == "anthropic":
+            ephemeral = {"type": "ephemeral"}
+            if sys_text:
+                system_field = [{"type": "text", "text": sys_text, "cache_control": ephemeral}]
+            if tools_payload:
+                tools_payload[-1] = {**tools_payload[-1], "cache_control": ephemeral}
+            if anth_msgs and anth_msgs[-1].get("role") == "user":
+                content = anth_msgs[-1]["content"]
+                if isinstance(content, str) and content:
+                    anth_msgs[-1] = {"role": "user", "content": [{"type": "text", "text": content, "cache_control": ephemeral}]}
+                elif isinstance(content, list) and content:
+                    anth_msgs[-1] = {"role": "user", "content": [*content[:-1], {**content[-1], "cache_control": ephemeral}]}
+
         body: dict[str, Any] = {
             "model": self.model,
             "max_tokens": self.max_tokens if self.max_tokens is not None else default_max,
-            "system": "\n\n".join(sys_parts),
+            "system": system_field,
             "messages": anth_msgs,
-            "tools": [
-                {"name": t["name"], "description": t["description"], "input_schema": t["parameters"]}
-                for t in self.tools
-            ],
+            "tools": tools_payload,
         }
         if self.effort == "off":
             body["thinking"] = {"type": "disabled"}
