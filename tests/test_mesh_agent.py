@@ -1,10 +1,12 @@
 import asyncio
 import base64
+import http.client
 import io
 import json
 from pathlib import Path
 import subprocess
 import sys
+import urllib.request
 
 import pytest
 
@@ -216,6 +218,68 @@ async def test_openai_and_openrouter_detect_output_cutoffs(monkeypatch):
     r2 = await orr.complete([{"role": "system", "text": "s"}, {"role": "user", "text": "u"}])
     assert r2["truncated"] is True
     assert r2["usage"]["cost"] == {"total": 0.005}
+
+
+async def test_providers_surface_http_200_errors_and_unique_google_ids(monkeypatch):
+    monkeypatch.setattr(ProxyLLM, "_post", lambda self, u, h, b: {"error": {"message": "upstream 502"}})
+    orr = ProxyLLM({"provider": "openrouter", "model": "v/m", "baseUrl": "http://x/v1", "apiKey": "k"}, tools=MESH_TOOL_DEFS)
+    r_or = await orr.complete([{"role": "user", "text": "hi"}])
+    assert "upstream 502" in r_or["api_error"]
+
+    monkeypatch.setattr(
+        ProxyLLM,
+        "_post",
+        lambda self, u, h, b: {"candidates": [{"finishReason": "MALFORMED_FUNCTION_CALL", "content": {"parts": []}}]},
+    )
+    goog = ProxyLLM({"provider": "google", "model": "g", "baseUrl": "http://x/v1beta", "apiKey": "k"}, tools=MESH_TOOL_DEFS)
+    r_g = await goog.complete([{"role": "user", "text": "hi"}])
+    assert "MALFORMED_FUNCTION_CALL" in r_g["api_error"]
+
+    monkeypatch.setattr(
+        ProxyLLM,
+        "_post",
+        lambda self, u, h, b: {
+            "candidates": [{"finishReason": "STOP", "content": {"parts": [{"functionCall": {"name": "bash", "args": {"command": "id"}}}]}}]
+        },
+    )
+    id1 = (await goog.complete([{"role": "user", "text": "a"}]))["tool_calls"][0]["id"]
+    id2 = (await goog.complete([{"role": "user", "text": "b"}]))["tool_calls"][0]["id"]
+    assert id1 != id2 and id1.startswith("gc_")
+
+    monkeypatch.setattr(ProxyLLM, "_post", lambda self, u, h, b: {"content": [], "stop_reason": "refusal", "usage": {}})
+    anth = ProxyLLM({"provider": "anthropic", "model": "c", "baseUrl": "http://x", "apiKey": "k"}, tools=MESH_TOOL_DEFS)
+    assert "refused" in (await anth.complete([{"role": "user", "text": "hi"}]))["api_error"]
+
+
+def test_post_retries_transient_http_disconnect(monkeypatch):
+    attempts = 0
+
+    class FakeResp:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self):
+            return b'{"ok": true}'
+
+    def fake_urlopen(req, timeout=240):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise http.client.RemoteDisconnected("closed")
+        return FakeResp()
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    llm = ProxyLLM(
+        {"provider": "openrouter", "model": "v/m", "baseUrl": "http://x/v1", "apiKey": "k"},
+        tools=MESH_TOOL_DEFS,
+        max_retries=2,
+        retry_base_sec=0.0,
+    )
+    assert llm._post("http://x/v1/chat/completions", {}, {}) == {"ok": True}
+    assert attempts == 2
 
 
 async def test_agent_emits_error_on_output_limit_cutoff_and_keeps_append_only_session(tmp_path):

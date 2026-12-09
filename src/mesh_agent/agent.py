@@ -6,7 +6,6 @@ import json
 from pathlib import Path
 import sys
 import tempfile
-import urllib.error
 import uuid
 from typing import Any, Callable, TextIO
 
@@ -118,7 +117,7 @@ class MeshAgent:
             self.turn += 1
             try:
                 resp = await self.llm.complete(history)
-            except (urllib.error.URLError, TimeoutError, ValueError, RuntimeError) as exc:
+            except Exception as exc:
                 overflow = isinstance(exc, HTTPStatusError) and exc.is_context_overflow
                 shrunk = self.manage_context(history, force=True) if overflow else history
                 if shrunk is history:
@@ -127,7 +126,7 @@ class MeshAgent:
                 history = shrunk
                 try:
                     resp = await self.llm.complete(history)
-                except (urllib.error.URLError, TimeoutError, ValueError, RuntimeError) as retry_exc:
+                except Exception as retry_exc:
                     self._emit_error(f"Model request failed: {retry_exc}")
                     break
 

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import http.client
 import json
 import random
 import re
@@ -17,9 +18,6 @@ _GOOGLE_THINKING_LEVELS = {
     "minimal": "MINIMAL",
     "low": "LOW",
     "medium": "MEDIUM",
-    "high": "HIGH",
-    "xhigh": "HIGH",
-    "max": "HIGH",
 }
 
 
@@ -138,7 +136,7 @@ class ProxyLLM:
                     time.sleep(min(20.0, self.retry_base_sec * (2**attempt)) + random.uniform(0.0, 0.5))
                     continue
                 raise last_err from exc
-            except (urllib.error.URLError, TimeoutError, ValueError) as exc:
+            except (http.client.HTTPException, OSError, ValueError) as exc:
                 last_err = exc
                 if attempt + 1 < self.max_retries:
                     time.sleep(min(20.0, self.retry_base_sec * (2**attempt)))
@@ -240,12 +238,17 @@ class ProxyLLM:
         )
         calls = [
             {
-                "id": tc.get("id") or f"tc_{i}",
+                "id": tc.get("id") or f"tc_{uuid.uuid4().hex[:8]}",
                 "name": (tc.get("function") or {}).get("name") or "",
                 "arguments": parse_tool_args((tc.get("function") or {}).get("arguments")),
             }
-            for i, tc in enumerate(msg.get("tool_calls") or [])
+            for tc in (msg.get("tool_calls") or [])
         ]
+        err = raw.get("error") or ch.get("error")
+        api_error = None
+        if err or not raw.get("choices") or finish_reason == "error":
+            detail = err.get("message") if isinstance(err, dict) else err
+            api_error = str(detail or "OpenRouter returned no choices")
         r_details = msg.get("reasoning_details") if isinstance(msg.get("reasoning_details"), list) else None
         return {
             "text": msg.get("content") or None,
@@ -255,6 +258,7 @@ class ProxyLLM:
             "usage": usage,
             "stop_reason": finish_reason,
             "truncated": finish_reason == "length",
+            "api_error": api_error,
         }
 
     async def _complete_anthropic(self, history: list[dict[str, Any]]) -> dict[str, Any]:
@@ -346,7 +350,7 @@ class ProxyLLM:
             elif btype == "tool_use":
                 calls.append(
                     {
-                        "id": b.get("id") or f"tu_{i}",
+                        "id": b.get("id") or f"tu_{uuid.uuid4().hex[:8]}",
                         "name": b.get("name") or "",
                         "arguments": parse_tool_args(b.get("input")),
                     }
@@ -362,6 +366,12 @@ class ProxyLLM:
             reasoning_tok=int(out_det.get("thinking_tokens") or 0),
         )
         stop_reason = raw.get("stop_reason")
+        api_error = None
+        if raw.get("type") == "error":
+            err = raw.get("error")
+            api_error = str((err.get("message") if isinstance(err, dict) else err) or "Anthropic API error")
+        elif stop_reason == "refusal":
+            api_error = "Anthropic response refused"
         return {
             "text": "\n".join(texts) or None,
             "reasoning": "\n".join(thinks) or None,
@@ -370,6 +380,7 @@ class ProxyLLM:
             "usage": usage,
             "stop_reason": stop_reason,
             "truncated": stop_reason == "max_tokens",
+            "api_error": api_error,
         }
 
     async def _complete_openai_responses(self, history: list[dict[str, Any]]) -> dict[str, Any]:
@@ -433,7 +444,7 @@ class ProxyLLM:
             elif itype == "function_call":
                 calls.append(
                     {
-                        "id": item.get("call_id") or item.get("id") or f"fc_{i}",
+                        "id": item.get("call_id") or item.get("id") or f"fc_{uuid.uuid4().hex[:8]}",
                         "name": item.get("name") or "",
                         "arguments": parse_tool_args(item.get("arguments")),
                     }
@@ -453,6 +464,8 @@ class ProxyLLM:
         api_error = None
         if status == "failed":
             api_error = str((raw.get("error") or {}).get("message") or "OpenAI response failed")
+        elif status == "incomplete" and incomplete_reason != "max_output_tokens":
+            api_error = f"OpenAI response incomplete: {incomplete_reason or 'unknown'}"
         return {
             "text": "\n".join(texts) or None,
             "reasoning": "\n".join(thinks) or None,
@@ -543,7 +556,13 @@ class ProxyLLM:
                 texts.append(p["text"])
             elif p.get("functionCall"):
                 fc = p["functionCall"]
-                calls.append({"id": f"gc_{i}", "name": fc.get("name") or "", "arguments": parse_tool_args(fc.get("args"))})
+                calls.append(
+                    {
+                        "id": f"gc_{uuid.uuid4().hex[:8]}",
+                        "name": fc.get("name") or "",
+                        "arguments": parse_tool_args(fc.get("args")),
+                    }
+                )
         u = raw.get("usageMetadata") or {}
         cached = int(u.get("cachedContentTokenCount") or 0)
         p_tok = int(u.get("promptTokenCount") or 0)
@@ -555,6 +574,7 @@ class ProxyLLM:
             reasoning_tok=int(u.get("thoughtsTokenCount") or 0),
         )
         finish_reason = cand.get("finishReason")
+        api_error = None if finish_reason in (None, "STOP", "MAX_TOKENS") else f"Google response stopped: {finish_reason}"
         return {
             "text": "\n".join(texts) or None,
             "reasoning": "\n".join(thinks) or None,
@@ -563,4 +583,5 @@ class ProxyLLM:
             "usage": usage,
             "stop_reason": finish_reason,
             "truncated": finish_reason == "MAX_TOKENS",
+            "api_error": api_error,
         }
