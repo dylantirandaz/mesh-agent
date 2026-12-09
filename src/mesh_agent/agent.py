@@ -32,7 +32,6 @@ class MeshAgent:
     ) -> None:
         self.llm = llm
         self.emit = emit
-        self.output_cap = max(4096, int(output_cap))
         self.compact_threshold_tok = compact_threshold_tok
 
         self.session_dir = session_dir or Path(tempfile.mkdtemp(prefix="mesh-session-"))
@@ -41,7 +40,8 @@ class MeshAgent:
         self.session_file = self.session_dir / f"{ts}_{uuid.uuid4().hex[:8]}.jsonl"
 
         self.out_dir = self.session_dir / "outputs"
-        self.tools = ToolExecutor(out_dir=self.out_dir, output_cap=self.output_cap)
+        self.tools = ToolExecutor(out_dir=self.out_dir, output_cap=output_cap)
+        self.output_cap = self.tools.output_cap
         self.turn = 0
         self.last_ctx_tok = 0
 

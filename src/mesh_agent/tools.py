@@ -114,8 +114,8 @@ def _ssh_run(target: str, script: str, timeout_s: float = 20.0) -> tuple[int, by
 
 
 class ToolExecutor:
-    def __init__(self, *, out_dir: Path | None = None, output_cap: int = 16384) -> None:
-        self.out_dir = out_dir or Path(tempfile.mkdtemp(prefix="mesh-out-"))
+    def __init__(self, *, out_dir: Path, output_cap: int = 16384) -> None:
+        self.out_dir = out_dir
         self.out_dir.mkdir(parents=True, exist_ok=True)
         self.output_cap = max(4096, int(output_cap))
 
@@ -134,7 +134,7 @@ class ToolExecutor:
     @staticmethod
     def _write_bytes(path_str: str, data: bytes, target: str | None) -> str | None:
         if target is None:
-            path = Path(path_str)
+            path = Path(os.path.realpath(path_str))
             path.parent.mkdir(parents=True, exist_ok=True)
             st = path.stat() if path.exists() else None
             fd, tmp_name = tempfile.mkstemp(prefix=".mesh-tmp-", dir=str(path.parent))
@@ -148,6 +148,8 @@ class ToolExecutor:
                             os.chown(tmp_name, st.st_uid, st.st_gid)
                         except OSError:
                             pass
+                else:
+                    os.chmod(tmp_name, 0o644)
                 os.replace(tmp_name, path)
                 return None
             except Exception as exc:
@@ -160,6 +162,7 @@ class ToolExecutor:
         b64 = base64.b64encode(data).decode("ascii")
         script = (
             f"p={shlex.quote(path_str)}\n"
+            'if [ -L "$p" ]; then p=$(readlink -f "$p" 2>/dev/null || echo "$p"); fi\n'
             'dir=$(dirname "$p")\n'
             'mkdir -p "$dir" || exit 1\n'
             'tmp="${dir}/.mesh-tmp.$$"\n'
@@ -219,17 +222,16 @@ class ToolExecutor:
                     await asyncio.wait_for(proc.wait(), timeout=5.0)
                 except asyncio.TimeoutError:
                     pass
+            done, _ = await asyncio.wait({reader}, timeout=2.0)
+            held_open = not done
+            if held_open:
+                reader.cancel()
+            await asyncio.gather(reader, return_exceptions=True)
         except BaseException:
             if proc.returncode is None:
                 _kill_group(proc)
             reader.cancel()
             raise
-
-        done, _ = await asyncio.wait({reader}, timeout=2.0)
-        held_open = not done
-        if held_open:
-            reader.cancel()
-        await asyncio.gather(reader, return_exceptions=True)
 
         text = b"".join(chunks).decode("utf-8", errors="replace") if chunks else ""
         rc = -1 if timed_out else (proc.returncode or 0)
@@ -396,5 +398,5 @@ class ToolExecutor:
                     tag,
                 )
             return f"error: unknown tool {tool_name!r} (available: bash, read, edit, write)", True
-        except ValueError as exc:
+        except Exception as exc:
             return f"error: {exc}", True

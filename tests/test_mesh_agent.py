@@ -291,6 +291,7 @@ async def test_tool_executor_remote_write_leaves_no_backups(monkeypatch, tmp_pat
     assert "Wrote root@web:/etc/app.conf" in out
     assert len(captured_scripts) == 1
     assert "mesh-backups" not in captured_scripts[0][1]
+    assert 'readlink -f "$p"' in captured_scripts[0][1]
     assert "trap 'rm -f \"$tmp\"' EXIT" in captured_scripts[0][1]
 
 
@@ -447,6 +448,33 @@ async def test_tool_executor_rejects_unknown_tool_names(tmp_path, tool):
     assert is_err is True
     assert "unknown tool" in out
     assert "should_not_run" not in out
+
+
+async def test_tool_executor_returns_error_on_write_oserror(tmp_path):
+    blocker = tmp_path / "not_a_dir"
+    blocker.write_text("x", encoding="utf-8")
+    ex = ToolExecutor(out_dir=tmp_path / "out")
+    out, is_err = await ex.execute("write", {"path": str(blocker / "child.txt"), "content": "hi"}, "t1_0")
+    assert is_err is True
+    assert out.startswith("error:")
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX mode and symlink semantics")
+async def test_write_preserves_symlink_and_defaults_new_files_to_0644(tmp_path):
+    ex = ToolExecutor(out_dir=tmp_path / "out")
+    fresh = tmp_path / "new.conf"
+    _, is_err = await ex.execute("write", {"path": str(fresh), "content": "a=1\n"}, "t1_0")
+    assert not is_err
+    assert (fresh.stat().st_mode & 0o777) == 0o644
+
+    target = tmp_path / "real.conf"
+    target.write_text("v=1\n", encoding="utf-8")
+    link = tmp_path / "link.conf"
+    link.symlink_to(target)
+    _, is_err = await ex.execute("edit", {"path": str(link), "old_text": "v=1", "new_text": "v=2"}, "t1_1")
+    assert not is_err
+    assert link.is_symlink()
+    assert target.read_text(encoding="utf-8") == "v=2\n"
 
 
 async def test_agent_records_compaction_in_session_log(tmp_path):
