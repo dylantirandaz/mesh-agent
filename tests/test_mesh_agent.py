@@ -394,6 +394,23 @@ async def test_agent_kills_in_flight_bash_on_stop_event(tmp_path, monkeypatch):
     assert await asyncio.wait_for(spawned[0].wait(), timeout=2.0) != 0
 
 
+async def test_agent_emits_error_when_max_turns_exhausted(tmp_path):
+    target = tmp_path / "f.txt"
+    llm = FakeLLM([{
+        "text": None,
+        "reasoning": None,
+        "tool_calls": [{"id": "c1", "name": "write", "arguments": {"path": str(target), "content": "x"}}],
+        "usage": {"input": 10, "cacheRead": 0, "output": 5},
+        "stop_reason": "tool_use",
+        "truncated": False,
+    }])
+    events = []
+    agent = MeshAgent(llm=llm, emit=events.append, session_dir=tmp_path / "sessions")
+    await agent.run("loop", asyncio.Event(), max_turns=1)
+    assert events[-1]["type"] == "error"
+    assert "max_turns (1)" in events[-1]["text"]
+
+
 @pytest.mark.parametrize(
     "tool,args,match",
     [

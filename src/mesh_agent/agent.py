@@ -183,3 +183,5 @@ class MeshAgent:
                 break
             results = tool_task.result()
             history.append({"role": "tool_results", "results": results})
+        else:
+            self._emit_error(f"Reached max_turns ({max_turns}) without a final reply")
