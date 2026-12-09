@@ -78,6 +78,12 @@ def parse_tool_args(raw: Any) -> dict[str, Any]:
     return {"_parse_error": f"invalid JSON tool arguments: {text[:200]}"}
 
 
+class HTTPStatusError(RuntimeError):
+    def __init__(self, status: int, body: str) -> None:
+        super().__init__(f"HTTP {status}: {body}")
+        self.status = status
+
+
 class ProxyLLM:
     def __init__(
         self,
@@ -119,7 +125,7 @@ class ProxyLLM:
                     body = exc.read().decode("utf-8", errors="replace")[:500]
                 except Exception:
                     pass
-                last_err = RuntimeError(f"HTTP {exc.code}: {body}")
+                last_err = HTTPStatusError(exc.code, body)
                 if exc.code in _RETRYABLE_HTTP and attempt + 1 < self.max_retries:
                     time.sleep(min(20.0, self.retry_base_sec * (2**attempt)) + random.uniform(0.0, 0.5))
                     continue

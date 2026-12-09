@@ -10,7 +10,7 @@ import pytest
 
 from mesh_agent import __version__
 from mesh_agent.agent import MeshAgent, write_ndjson
-from mesh_agent.llm import ProxyLLM, build_usage, parse_tool_args
+from mesh_agent.llm import HTTPStatusError, ProxyLLM, build_usage, parse_tool_args
 from mesh_agent.tools import MESH_TOOL_DEFS, ToolExecutor
 
 
@@ -457,6 +457,9 @@ async def test_agent_records_compaction_in_session_log(tmp_path):
 
     compacted = agent.manage_context(history)
     assert len(compacted[3]["results"][0]["content"]) < len(big)
+    ref = agent.out_dir / "ctx_3_0.txt"
+    assert ref.read_text(encoding="utf-8") == big
+    assert str(ref) in compacted[3]["results"][0]["content"]
 
     records = [json.loads(line) for line in agent.session_file.read_text(encoding="utf-8").splitlines()]
     assert len(records) == 1
@@ -464,8 +467,46 @@ async def test_agent_records_compaction_in_session_log(tmp_path):
     assert records[0]["entries"][0]["tool_call_id"] == "c1"
     assert records[0]["entries"][0]["content"] == compacted[3]["results"][0]["content"]
 
-    agent.manage_context(compacted)
+    assert agent.manage_context(compacted) is compacted
     assert len(agent.session_file.read_text(encoding="utf-8").splitlines()) == 1
+
+
+async def test_agent_retries_once_with_forced_compaction_on_400_overflow(tmp_path):
+    big_file = tmp_path / "big.txt"
+    big_file.write_text("A" * 3000, encoding="utf-8")
+    calls = 0
+
+    class OverflowOnceLLM:
+        async def complete(self, history):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                return {
+                    "text": None,
+                    "reasoning": None,
+                    "tool_calls": [{"id": "c1", "name": "read", "arguments": {"path": str(big_file)}}],
+                    "usage": {"input": 100, "cacheRead": 0, "output": 10},
+                    "stop_reason": "tool_use",
+                    "truncated": False,
+                }
+            if calls == 2:
+                raise HTTPStatusError(400, "context length exceeded")
+            assert "compacted" in history[3]["results"][0]["content"]
+            return {
+                "text": "recovered",
+                "reasoning": None,
+                "tool_calls": [],
+                "usage": {"input": 200, "cacheRead": 0, "output": 10},
+                "stop_reason": "end_turn",
+                "truncated": False,
+            }
+
+    events = []
+    agent = MeshAgent(llm=OverflowOnceLLM(), emit=events.append, session_dir=tmp_path / "sessions")
+    await agent.run("read it", asyncio.Event())
+    assert calls == 3
+    assert [e["type"] for e in events] == ["message", "tool_call", "tool_result", "message"]
+    assert events[-1]["text"] == "recovered"
 
 
 async def test_cli_end_event_is_not_aborted_on_model_cutoff(tmp_path, monkeypatch, capsys):

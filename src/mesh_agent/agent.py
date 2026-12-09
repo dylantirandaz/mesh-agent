@@ -69,10 +69,10 @@ class MeshAgent:
         self._record_session(event)
         self.emit(event)
 
-    def manage_context(self, history: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        if self.last_ctx_tok < self.compact_threshold_tok or len(history) <= 10:
+    def manage_context(self, history: list[dict[str, Any]], *, force: bool = False) -> list[dict[str, Any]]:
+        if not force and (self.last_ctx_tok < self.compact_threshold_tok or len(history) <= 10):
             return history
-        cutoff = len(history) - 6
+        cutoff = len(history) if force else len(history) - 6
         compacted: list[dict[str, Any]] = []
         changed_entries: list[dict[str, str]] = []
         for idx, item in enumerate(history):
@@ -80,22 +80,25 @@ class MeshAgent:
                 compacted.append(item)
                 continue
             new_res = []
-            for r in item.get("results") or []:
+            for j, r in enumerate(item.get("results") or []):
                 c = str(r.get("content") or "")
                 if len(c) > 1200:
-                    c = c[:400] + f"\n... [compacted {len(c)} chars; full output in {self.out_dir}] ...\n" + c[-300:]
+                    ref = self.out_dir / f"ctx_{idx}_{j}.txt"
+                    ref.write_text(c, encoding="utf-8")
+                    c = c[:400] + f"\n... [compacted {len(c)} chars; full text in {ref}] ...\n" + c[-300:]
                     changed_entries.append({"tool_call_id": str(r.get("id") or ""), "content": c})
                 new_res.append({**r, "content": c})
             compacted.append({**item, "results": new_res})
-        if changed_entries:
-            self._record_session(
-                {
-                    "type": "compaction",
-                    "turn": self.turn,
-                    "ctx_tokens": self.last_ctx_tok,
-                    "entries": changed_entries,
-                }
-            )
+        if not changed_entries:
+            return history
+        self._record_session(
+            {
+                "type": "compaction",
+                "turn": self.turn,
+                "ctx_tokens": self.last_ctx_tok,
+                "entries": changed_entries,
+            }
+        )
         return compacted
 
     async def run(self, prompt: str, stop_event: asyncio.Event, *, max_turns: int = 200) -> None:
@@ -115,8 +118,16 @@ class MeshAgent:
             try:
                 resp = await self.llm.complete(history)
             except (urllib.error.URLError, TimeoutError, ValueError, RuntimeError) as exc:
-                self._emit_error(f"Model request failed: {exc}")
-                break
+                shrunk = self.manage_context(history, force=True) if getattr(exc, "status", None) in (400, 413) else history
+                if shrunk is history:
+                    self._emit_error(f"Model request failed: {exc}")
+                    break
+                history = shrunk
+                try:
+                    resp = await self.llm.complete(history)
+                except (urllib.error.URLError, TimeoutError, ValueError, RuntimeError) as retry_exc:
+                    self._emit_error(f"Model request failed: {retry_exc}")
+                    break
 
             u = resp.get("usage") or {}
             self.last_ctx_tok = int(u.get("input") or 0) + int(u.get("cacheRead") or 0) + int(u.get("cacheWrite") or 0)
