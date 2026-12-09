@@ -81,6 +81,23 @@ MESH_TOOL_DEFS: list[dict[str, Any]] = [
 ]
 
 
+def _kill_group(proc: asyncio.subprocess.Process) -> None:
+    try:
+        if os.name == "posix":
+            os.killpg(proc.pid, signal.SIGKILL)
+        else:
+            proc.kill()
+    except OSError:
+        pass
+
+
+async def _pump(stream: asyncio.StreamReader | None, chunks: list[bytes]) -> None:
+    if stream is None:
+        return
+    while chunk := await stream.read(65536):
+        chunks.append(chunk)
+
+
 def _ssh_run(target: str, script: str, timeout_s: float = 20.0) -> tuple[int, bytes, str]:
     try:
         proc = subprocess.run(
@@ -177,6 +194,7 @@ class ToolExecutor:
             return "error: empty command", True
         to_s = max(1, min(600, int(timeout_s or 120)))
         kwargs: dict[str, Any] = {
+            "stdin": asyncio.subprocess.DEVNULL,
             "stdout": asyncio.subprocess.PIPE,
             "stderr": asyncio.subprocess.STDOUT,
             "env": {**os.environ, "MESH_OUT_DIR": str(self.out_dir)},
@@ -188,25 +206,35 @@ class ToolExecutor:
         except FileNotFoundError:
             proc = await asyncio.create_subprocess_shell(command, **kwargs)
 
+        chunks: list[bytes] = []
+        reader = asyncio.create_task(_pump(proc.stdout, chunks))
         timed_out = False
         try:
-            raw_out, _ = await asyncio.wait_for(proc.communicate(), timeout=to_s)
-        except asyncio.TimeoutError:
-            timed_out = True
             try:
-                if os.name == "posix":
-                    os.killpg(proc.pid, signal.SIGKILL)
-                else:
-                    proc.kill()
-            except ProcessLookupError:
-                pass
-            try:
-                raw_out, _ = await asyncio.wait_for(proc.communicate(), timeout=5)
+                await asyncio.wait_for(proc.wait(), timeout=to_s)
             except asyncio.TimeoutError:
-                raw_out = b""
+                timed_out = True
+                _kill_group(proc)
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=5.0)
+                except asyncio.TimeoutError:
+                    pass
+        except BaseException:
+            if proc.returncode is None:
+                _kill_group(proc)
+            reader.cancel()
+            raise
 
-        text = raw_out.decode("utf-8", errors="replace") if raw_out else ""
+        done, _ = await asyncio.wait({reader}, timeout=2.0)
+        held_open = not done
+        if held_open:
+            reader.cancel()
+        await asyncio.gather(reader, return_exceptions=True)
+
+        text = b"".join(chunks).decode("utf-8", errors="replace") if chunks else ""
         rc = -1 if timed_out else (proc.returncode or 0)
+        if held_open:
+            text = f"{text}\n[a background process still holds stdout; redirect it (>file 2>&1 &) to keep it running reliably]".strip()
         if timed_out:
             text = f"{text}\n[command timed out after {to_s}s]".strip()
         elif rc != 0:

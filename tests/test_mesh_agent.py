@@ -336,6 +336,32 @@ async def test_read_streams_window_with_total_line_count(tmp_path):
     assert "    4 | line 4\n    5 | line 5\n    6 | line 6" in out
 
 
+async def test_bash_preserves_partial_output_on_timeout(tmp_path, monkeypatch):
+    real_exec = asyncio.create_subprocess_exec
+
+    async def py_exec(prog, flag, code, **kwargs):
+        assert prog == "bash" and flag == "-c"
+        assert kwargs.get("stdin") == asyncio.subprocess.DEVNULL
+        return await real_exec(sys.executable, "-u", "-c", code, **kwargs)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", py_exec)
+    ex = ToolExecutor(out_dir=tmp_path / "out")
+    code = "import time; print('before_timeout', flush=True); time.sleep(10)"
+    out, is_err = await ex.execute("bash", {"command": code, "timeout_s": 1}, "t1_0")
+    assert is_err is True
+    assert "before_timeout" in out
+    assert "timed out after 1s" in out
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX background process test")
+async def test_bash_returns_on_exit_when_background_child_holds_stdout(tmp_path):
+    ex = ToolExecutor(out_dir=tmp_path / "out")
+    out, is_err = await ex.execute("bash", {"command": "sleep 5 & echo started", "timeout_s": 10}, "t1_0")
+    assert not is_err
+    assert "started" in out
+    assert "background process still holds stdout" in out
+
+
 @pytest.mark.parametrize(
     "tool,args,match",
     [
