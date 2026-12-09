@@ -362,6 +362,38 @@ async def test_bash_returns_on_exit_when_background_child_holds_stdout(tmp_path)
     assert "background process still holds stdout" in out
 
 
+async def test_agent_kills_in_flight_bash_on_stop_event(tmp_path, monkeypatch):
+    real_exec = asyncio.create_subprocess_exec
+    spawned = []
+
+    async def py_exec(prog, flag, code, **kwargs):
+        proc = await real_exec(sys.executable, "-u", "-c", code, **kwargs)
+        spawned.append(proc)
+        return proc
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", py_exec)
+    llm = FakeLLM([{
+        "text": None,
+        "reasoning": None,
+        "tool_calls": [{"id": "c1", "name": "bash", "arguments": {"command": "import time; time.sleep(30)", "timeout_s": 30}}],
+        "usage": {"input": 10, "cacheRead": 0, "output": 5},
+        "stop_reason": "tool_use",
+        "truncated": False,
+    }])
+    stop = asyncio.Event()
+    agent = MeshAgent(llm=llm, emit=lambda _: None, session_dir=tmp_path / "sessions")
+
+    async def trigger_stop():
+        await asyncio.sleep(0.2)
+        stop.set()
+
+    stopper = asyncio.create_task(trigger_stop())
+    await asyncio.wait_for(agent.run("run", stop), timeout=3.0)
+    await stopper
+    assert len(spawned) == 1
+    assert await asyncio.wait_for(spawned[0].wait(), timeout=2.0) != 0
+
+
 @pytest.mark.parametrize(
     "tool,args,match",
     [

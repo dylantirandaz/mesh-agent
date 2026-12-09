@@ -172,5 +172,14 @@ class MeshAgent:
                 self.emit(res_event)
                 return {"id": tc["id"], "name": tname, "content": out_txt, "is_error": is_err}
 
-            results = await asyncio.gather(*(run_one(i, tc) for i, tc in enumerate(tcs)))
+            tool_task = asyncio.ensure_future(asyncio.gather(*(run_one(i, tc) for i, tc in enumerate(tcs))))
+            stop_task = asyncio.ensure_future(stop_event.wait())
+            await asyncio.wait({tool_task, stop_task}, return_when=asyncio.FIRST_COMPLETED)
+            if not stop_task.done():
+                stop_task.cancel()
+            if not tool_task.done():
+                tool_task.cancel()
+                await asyncio.gather(tool_task, return_exceptions=True)
+                break
+            results = tool_task.result()
             history.append({"role": "tool_results", "results": results})
