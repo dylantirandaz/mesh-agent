@@ -76,6 +76,26 @@ def parse_tool_args(raw: Any) -> dict[str, Any]:
     return {"_parse_error": f"invalid JSON tool arguments: {text[:200]}"}
 
 
+def _merge_user_turns(msgs: list[dict[str, Any]], key: str) -> list[dict[str, Any]]:
+    """Merge consecutive user turns, keeping block order (tool results stay before following text).
+
+    Anthropic `content` may be a string; Google `parts` is always a list.
+    """
+    merged: list[dict[str, Any]] = []
+    for m in msgs:
+        if merged and m["role"] == "user" and merged[-1]["role"] == "user":
+            blocks: list[Any] = []
+            for value in (merged[-1][key], m[key]):
+                if isinstance(value, list):
+                    blocks.extend(value)
+                elif value:
+                    blocks.append({"type": "text", "text": value})
+            merged[-1] = {**merged[-1], key: blocks}
+        else:
+            merged.append(m)
+    return merged
+
+
 class HTTPStatusError(RuntimeError):
     def __init__(self, status: int, body: str) -> None:
         super().__init__(f"HTTP {status}: {body}")
@@ -107,6 +127,13 @@ class ProxyLLM:
         self.effort = str(raw_effort).strip().lower() if raw_effort is not None and str(raw_effort).strip() else None
         raw_max_tokens = cfg.get("maxTokens")
         self.max_tokens = int(raw_max_tokens) if raw_max_tokens is not None else None
+        self.encrypted_reasoning = cfg.get("encryptedReasoning", True)
+        if not isinstance(self.encrypted_reasoning, bool):
+            raise ValueError(f"encryptedReasoning must be a boolean, got {self.encrypted_reasoning!r}")
+        raw_timeout = cfg.get("requestTimeout")
+        self.request_timeout = 900.0 if raw_timeout is None else float(raw_timeout)
+        if isinstance(raw_timeout, bool) or self.request_timeout <= 0:
+            raise ValueError(f"requestTimeout must be a positive number of seconds, got {raw_timeout!r}")
         self.tools = tools
         self.max_retries = max_retries
         self.retry_base_sec = retry_base_sec
@@ -123,7 +150,7 @@ class ProxyLLM:
                 method="POST",
             )
             try:
-                with urllib.request.urlopen(req, timeout=240) as resp:
+                with urllib.request.urlopen(req, timeout=self.request_timeout) as resp:
                     return json.loads(resp.read().decode("utf-8", errors="replace"))
             except urllib.error.HTTPError as exc:
                 body = ""
@@ -297,6 +324,7 @@ class ProxyLLM:
                         ],
                     }
                 )
+        anth_msgs = _merge_user_turns(anth_msgs, "content")
 
         default_max = 16384 if self.provider == "tinker" else 32768
         sys_text = "\n\n".join(sys_parts)
@@ -393,6 +421,10 @@ class ProxyLLM:
             elif role == "user":
                 inp.append({"type": "message", "role": "user", "content": item["text"]})
             elif role == "assistant":
+                raw_items = item.get("openai_items")
+                if isinstance(raw_items, list) and raw_items:
+                    inp.extend(raw_items)
+                    continue
                 if item.get("text"):
                     inp.append({"type": "message", "role": "assistant", "content": item["text"]})
                 for tc in item.get("tool_calls") or []:
@@ -417,6 +449,8 @@ class ProxyLLM:
                 for t in self.tools
             ],
         }
+        if self.encrypted_reasoning:
+            body["include"] = ["reasoning.encrypted_content"]
         if self.max_tokens is not None:
             body["max_output_tokens"] = self.max_tokens
         if self.effort == "off":
@@ -430,8 +464,8 @@ class ProxyLLM:
             {"Authorization": f"Bearer {self.api_key}"},
             body,
         )
-        texts, thinks, calls = [], [], []
-        for i, item in enumerate(raw.get("output") or []):
+        texts, thinks, calls, preserved = [], [], [], []
+        for item in raw.get("output") or []:
             itype = item.get("type")
             if itype == "message":
                 for part in item.get("content") or []:
@@ -442,13 +476,17 @@ class ProxyLLM:
                     if s.get("text"):
                         thinks.append(s["text"])
             elif itype == "function_call":
+                call_id = item.get("call_id") or item.get("id") or f"fc_{uuid.uuid4().hex[:8]}"
+                item = {**item, "call_id": call_id}
                 calls.append(
                     {
-                        "id": item.get("call_id") or item.get("id") or f"fc_{uuid.uuid4().hex[:8]}",
+                        "id": call_id,
                         "name": item.get("name") or "",
                         "arguments": parse_tool_args(item.get("arguments")),
                     }
                 )
+            if itype in ("message", "reasoning", "function_call"):
+                preserved.append(item)
         u = raw.get("usage") or {}
         cached = int((u.get("input_tokens_details") or {}).get("cached_tokens") or 0)
         in_tot = int(u.get("input_tokens") or 0)
@@ -469,6 +507,7 @@ class ProxyLLM:
         return {
             "text": "\n".join(texts) or None,
             "reasoning": "\n".join(thinks) or None,
+            "openai_items": preserved or None,
             "tool_calls": calls,
             "usage": usage,
             "stop_reason": incomplete_reason or status,
@@ -507,6 +546,7 @@ class ProxyLLM:
                         ],
                     }
                 )
+        contents = _merge_user_turns(contents, "parts")
 
         gen_cfg: dict[str, Any] = {}
         if self.max_tokens is not None:

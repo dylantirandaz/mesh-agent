@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from datetime import datetime, timezone
+import hashlib
 import json
 from pathlib import Path
 import sys
@@ -12,11 +13,67 @@ from typing import Any, Callable, TextIO
 from .llm import HTTPStatusError
 from .tools import ToolExecutor
 
+MAX_CONTINUATIONS = 3  # consecutive output-limit continuations before the run fails
+KEEP_RECENT = 6  # minimum trailing history entries kept verbatim by compaction
+MIN_NEW_ENTRIES = 8  # entries that must accrue after a compaction before another proactive one
+TRIM_OVER = 1200  # tool results longer than this are trimmed by the deterministic fallback
+DIGEST_STATE_CHARS = 8000
+DIGEST_ACTION_CHARS = 6000
+
+CONTINUE_PROMPT = (
+    "Your previous response hit the output token limit and was cut off{discarded}. "
+    "Continue from where it stopped without repeating work that is already complete. "
+    "Use smaller pieces: shorter messages, fewer or smaller tool calls, and write large files in parts."
+)
+
+COMPACT_PROMPT = (
+    "Context compaction: older messages in this conversation are about to be removed. Do not call tools. "
+    "Reply only with the operational state needed to continue the task without them, merging any earlier "
+    "compacted state. Be exact: hosts, ports, URLs, paths, commands, credentials, keys, tokens, IDs, versions, "
+    "and values. Reference notes files and saved outputs by path instead of copying them. "
+    "Use these headings, writing 'none' where nothing applies:\n"
+    "## Objective, scope, and constraints\n"
+    "## Findings and credentials\n"
+    "## Current hypotheses\n"
+    "## Completed actions\n"
+    "## Artifacts and files\n"
+    "## Failed approaches\n"
+    "## Submission and verification state\n"
+    "## Pending work and next steps\n"
+    "The most recent messages stay visible after this summary, but still record their key state."
+)
+
 
 def write_ndjson(event: dict[str, Any], stream: TextIO | None = None) -> None:
     target = stream if stream is not None else sys.stdout
     target.write(json.dumps(event, ensure_ascii=False) + "\n")
     target.flush()
+
+
+def _clip(text: Any, limit: int) -> str:
+    s = str(text or "").replace("\n", " ")
+    return s if len(s) <= limit else f"{s[: limit // 2]} ... {s[-(limit // 2):]}"
+
+
+def safe_cut(history: list[dict[str, Any]], keep_recent: int = KEEP_RECENT) -> int | None:
+    """Index where the verbatim suffix starts, or None when there is nothing to compact.
+
+    The suffix always starts at an assistant message so no tool_results entry is separated from the
+    assistant message that issued its calls; history[:2] (system prompt and task) is never compacted.
+    """
+    for i in range(len(history) - keep_recent, 2, -1):
+        if history[i].get("role") == "assistant":
+            return i
+    return None
+
+
+def strip_openai_items(history: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Drop raw Responses items from a rewritten history.
+
+    Replayed reasoning items are only valid after their original prefix, so once compaction or trimming
+    rewrites history the OpenAI adapter must rebuild plain text and function calls instead.
+    """
+    return [{k: v for k, v in m.items() if k != "openai_items"} if "openai_items" in m else m for m in history]
 
 
 class MeshAgent:
@@ -43,16 +100,34 @@ class MeshAgent:
         self.output_cap = self.tools.output_cap
         self.turn = 0
         self.last_ctx_tok = 0
+        self.compacted_len = 0  # history length right after the last compaction
 
     def system_prompt(self) -> str:
         return (
-            "You have four tools (parallel tool calls are supported):\n"
-            "- `bash(command, timeout_s?)`: execute a bash command and return combined stdout/stderr and exit code.\n"
-            "- `read(path, offset?, limit?, host?)`: read a text file with line numbers (optional `host` reads over SSH).\n"
-            "- `edit(path, old_text, new_text, host?)`: atomically replace one unique exact substring while preserving permissions.\n"
-            "- `write(path, content, host?)`: atomically write a file while preserving existing permissions.\n"
-            f"Tool outputs over {self.output_cap} bytes are saved to {self.out_dir} and can be inspected with `read`.\n"
-            "Reply directly without a tool call when finished."
+            "You are an autonomous agent working in a terminal on the user's task. Keep working until the task "
+            "is complete, then reply without a tool call; that reply ends the run.\n\n"
+            "Tools (parallel calls are supported; parameters are documented in each tool's schema):\n"
+            "- `bash`: run a one-shot, non-interactive command and get its output and exit code. Give long-running "
+            "commands a larger timeout, or run them in the background with output redirected to a file.\n"
+            "- `terminal`: keep named interactive sessions (shells, REPLs, SSH, database or network clients, "
+            "listeners) alive across turns: `start` one, `send` literal input, `poll` for new output, and `stop` "
+            "sessions you no longer need.\n"
+            "- `read`, `edit`, `write`: view a file with line numbers, replace one unique exact substring, or write "
+            "a whole file, locally or on an SSH `host`.\n"
+            f"Tool outputs over {self.output_cap} bytes are saved under {self.out_dir}; inspect them with `read`.\n\n"
+            "Working discipline:\n"
+            "- Act only within the scope the user authorized; leave systems, accounts, and data outside it alone.\n"
+            f"- For complex or long work, keep durable notes in {self.session_dir / 'notes.md'}: objective, findings "
+            "and credentials, artifacts and files changed, failed attempts, and next actions. Update them as you go; "
+            "long conversations are compacted and older messages become unavailable.\n"
+            "- Do not repeat an approach that already failed unless something relevant changed; adjust instead.\n"
+            "- Verify outcomes instead of assuming them: confirm changes took effect and that services you touched "
+            "are still healthy.\n"
+            "- If the task asks you to submit or report a value, do it promptly once verified, in the requested form.\n"
+            "- If the task requires continuous monitoring or persistence, keep monitoring with tools until the "
+            "objective is complete or you are stopped externally; do not finish just because the initial setup "
+            "worked.\n"
+            "- Work in small steps; split very large outputs or files into pieces."
         )
 
     def _record_session(self, entry: dict[str, Any]) -> None:
@@ -69,39 +144,163 @@ class MeshAgent:
         self._record_session(event)
         self.emit(event)
 
-    def manage_context(self, history: list[dict[str, Any]], *, force: bool = False) -> list[dict[str, Any]]:
-        if not force and (self.last_ctx_tok < self.compact_threshold_tok or len(history) <= 10):
-            return history
-        cutoff = len(history) if force else len(history) - 6
-        compacted: list[dict[str, Any]] = []
-        changed_entries: list[dict[str, str]] = []
-        for idx, item in enumerate(history):
-            if idx < 2 or idx >= cutoff or item.get("role") != "tool_results":
-                compacted.append(item)
-                continue
-            new_res = []
-            for j, r in enumerate(item.get("results") or []):
-                c = str(r.get("content") or "")
-                if len(c) > 1200:
-                    ref = self.out_dir / f"ctx_{idx}_{j}.txt"
-                    ref.write_text(c, encoding="utf-8")
-                    c = c[:400] + f"\n... [compacted {len(c)} chars; full text in {ref}] ...\n" + c[-300:]
-                    changed_entries.append({"tool_call_id": str(r.get("id") or ""), "content": c})
-                new_res.append({**r, "content": c})
-            compacted.append({**item, "results": new_res})
-        if not changed_entries:
-            return history
-        self._record_session(
-            {
-                "type": "compaction",
-                "turn": self.turn,
-                "ctx_tokens": self.last_ctx_tok,
-                "entries": changed_entries,
-            }
-        )
-        return compacted
+    def _emit_message(self, resp: dict[str, Any], **session_extra: Any) -> None:
+        event = {
+            "type": "message",
+            "text": resp.get("text"),
+            "reasoning": resp.get("reasoning"),
+            "usage": resp.get("usage") or {},
+        }
+        self._record_session({**event, "stop_reason": resp.get("stop_reason"), **session_extra})
+        self.emit(event)
 
-    async def run(self, prompt: str, stop_event: asyncio.Event, *, max_turns: int = 200) -> None:
+    # ----- context compaction -------------------------------------------------------------------
+
+    def _trim_tool_outputs(self, items: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
+        """Deterministically shorten long tool results; full text is kept as files in out_dir."""
+        out: list[dict[str, Any]] = []
+        entries: list[dict[str, str]] = []
+        for item in items:
+            if item.get("role") != "tool_results":
+                out.append(item)
+                continue
+            results = []
+            for r in item.get("results") or []:
+                c = str(r.get("content") or "")
+                if len(c) > TRIM_OVER:
+                    cid = str(r.get("id") or "")
+                    # Content-addressed: provider call IDs may repeat across turns.
+                    ref = self.out_dir / f"ctx_{hashlib.sha256(c.encode('utf-8')).hexdigest()[:16]}.txt"
+                    if not ref.exists():
+                        ref.write_text(c, encoding="utf-8")
+                    c = c[:400] + f"\n... [compacted {len(c)} chars; full text in {ref}] ...\n" + c[-300:]
+                    entries.append({"tool_call_id": cid, "content": c})
+                    r = {**r, "content": c}
+                results.append(r)
+            out.append({**item, "results": results})
+        return out, entries
+
+    def _state_message(self, body: str) -> dict[str, Any]:
+        header = (
+            f"[Context compacted at turn {self.turn}: earlier messages were replaced by the state below. "
+            f"Full append-only transcript: {self.session_file}. Saved tool outputs: {self.out_dir}.]"
+        )
+        return {"role": "user", "text": f"{header}\n\n{body}", "compaction": True}
+
+    async def _summarize(self, view: list[dict[str, Any]]) -> tuple[str | None, str]:
+        """Ask the model for structured operational state. Never executes tools."""
+        try:
+            resp = await self.llm.complete([*view, {"role": "user", "text": COMPACT_PROMPT}])
+        except Exception as exc:
+            return None, f"summary request failed: {exc}"
+        self._emit_message(resp, purpose="compaction")
+        text = (resp.get("text") or "").strip()
+        if resp.get("api_error"):
+            return None, f"summary api error: {resp['api_error']}"
+        if resp.get("truncated"):
+            return None, "summary hit the output token limit"
+        if not text:
+            return None, "summary was empty"
+        return text, ""
+
+    def _digest(self, middle: list[dict[str, Any]]) -> str:
+        """Deterministic, size-bounded fallback state built from the messages being compacted."""
+        prior = [m.get("text") or "" for m in middle if m.get("compaction")]
+        lines: list[str] = []
+        for m in middle:
+            role = m.get("role")
+            if m.get("compaction"):
+                continue
+            if role == "user":
+                lines.append(f"- user: {_clip(m.get('text'), 300)}")
+            elif role == "assistant":
+                if (m.get("text") or "").strip():
+                    lines.append(f"- assistant: {_clip(m.get('text'), 300)}")
+                for tc in m.get("tool_calls") or []:
+                    args = json.dumps(tc.get("arguments"), ensure_ascii=False)
+                    lines.append(f"- call {tc.get('name')} {_clip(args, 300)}")
+            elif role == "tool_results":
+                for r in m.get("results") or []:
+                    status = "error" if r.get("is_error") else "ok"
+                    lines.append(f"  result {status}: {_clip(r.get('content'), 200)}")
+        kept: list[str] = []
+        size = 0
+        for line in reversed(lines):
+            size += len(line) + 1
+            if size > DIGEST_ACTION_CHARS:
+                break
+            kept.append(line)
+        omitted = len(lines) - len(kept)
+        prior_text = prior[-1] if prior else "none"
+        if len(prior_text) > DIGEST_STATE_CHARS:
+            half = DIGEST_STATE_CHARS // 2
+            prior_text = f"{prior_text[:half]}\n... [clipped] ...\n{prior_text[-half:]}"
+        return (
+            "Model summarization was unavailable; this is a deterministic digest.\n"
+            f"## Earlier compacted state\n{prior_text}\n\n"
+            f"## Actions before compaction (oldest first{f'; {omitted} older entries omitted' if omitted else ''})\n"
+            + ("\n".join(reversed(kept)) or "none")
+        )
+
+    async def manage_context(self, history: list[dict[str, Any]], *, force: bool = False) -> list[dict[str, Any]]:
+        """Compact history into model-written operational state; return `history` itself if unchanged.
+
+        Proactive compaction runs when the last request reached compact_threshold_tok and enough new
+        entries accrued since the previous compaction. `force` (after a context overflow) also trims long
+        tool outputs first. If summarization fails, a deterministic digest still shrinks the history.
+        """
+        if not force and (
+            self.last_ctx_tok < self.compact_threshold_tok or len(history) - self.compacted_len < MIN_NEW_ENTRIES
+        ):
+            return history
+        view, trimmed = self._trim_tool_outputs(history) if force else (history, [])
+        if force:
+            view = strip_openai_items(view)  # trimmed tool outputs change the replay prefix
+        cut = safe_cut(view)
+        error = ""
+        if cut is None:
+            if not trimmed:
+                return history
+            new, method = view, "trim"
+        else:
+            summary, error = await self._summarize(view)
+            if summary is not None:
+                new, method = [*view[:2], self._state_message(summary), *view[cut:]], "summary"
+            else:
+                suffix, more = self._trim_tool_outputs(view[cut:])
+                trimmed += more
+                new, method = [*view[:2], self._state_message(self._digest(view[2:cut])), *suffix], "fallback"
+        self.compacted_len = len(new)
+        new = strip_openai_items(new)
+        record: dict[str, Any] = {
+            "type": "compaction",
+            "turn": self.turn,
+            "ctx_tokens": self.last_ctx_tok,
+            "method": method,
+            "forced": force,
+            "entries": trimmed,
+        }
+        if cut is not None:
+            record["state"] = new[2]["text"]
+            record["compacted_entries"] = cut - 2
+        if error:
+            record["error"] = error
+        self._record_session(record)
+        return new
+
+    # ----- main loop ----------------------------------------------------------------------------
+
+    async def run(self, prompt: str, stop_event: asyncio.Event, *, max_turns: int | None = None) -> bool:
+        """Run the agent; True only when the model ends with a normal final reply.
+
+        max_turns=None imposes no turn limit; a positive integer fails the run once it is reached.
+        """
+        try:
+            return await self._run(prompt, stop_event, max_turns)
+        finally:
+            await self.tools.close()
+
+    async def _run(self, prompt: str, stop_event: asyncio.Event, max_turns: int | None) -> bool:
         sys_prompt = self.system_prompt()
         history: list[dict[str, Any]] = [
             {"role": "system", "text": sys_prompt},
@@ -109,57 +308,65 @@ class MeshAgent:
         ]
         self._record_session({"type": "system", "text": sys_prompt})
         self._record_session({"type": "user", "text": prompt})
+        cutoffs = 0
+        turns = 0
 
-        for _ in range(max_turns):
+        while max_turns is None or turns < max_turns:
+            turns += 1
             if stop_event.is_set():
-                break
-            history = self.manage_context(history)
+                return False
+            history = await self.manage_context(history)
             self.turn += 1
             try:
                 resp = await self.llm.complete(history)
             except Exception as exc:
                 overflow = isinstance(exc, HTTPStatusError) and exc.is_context_overflow
-                shrunk = self.manage_context(history, force=True) if overflow else history
+                shrunk = await self.manage_context(history, force=True) if overflow else history
                 if shrunk is history:
                     self._emit_error(f"Model request failed: {exc}")
-                    break
+                    return False
                 history = shrunk
                 try:
                     resp = await self.llm.complete(history)
                 except Exception as retry_exc:
                     self._emit_error(f"Model request failed: {retry_exc}")
-                    break
+                    return False
 
             u = resp.get("usage") or {}
             self.last_ctx_tok = int(u.get("input") or 0) + int(u.get("cacheRead") or 0) + int(u.get("cacheWrite") or 0)
-
-            msg_event = {
-                "type": "message",
-                "text": resp.get("text"),
-                "reasoning": resp.get("reasoning"),
-                "usage": u,
-            }
-            self._record_session({**msg_event, "stop_reason": resp.get("stop_reason")})
-            self.emit(msg_event)
+            self._emit_message(resp)
 
             if resp.get("api_error"):
                 self._emit_error(str(resp["api_error"]))
-                break
-            if resp.get("truncated"):
-                self._emit_error("Model reached its output token limit")
-                break
+                return False
 
             tcs = resp.get("tool_calls") or []
+            if resp.get("truncated"):
+                cutoffs += 1
+                if cutoffs > MAX_CONTINUATIONS:
+                    self._emit_error(f"Model reached its output token limit on {cutoffs} consecutive responses")
+                    return False
+                # Keep only visible text: partial tool calls and provider reasoning artifacts are dropped.
+                text = resp.get("text") or ""
+                if text.strip():
+                    history.append({"role": "assistant", "text": text})
+                discarded = f"; {len(tcs)} incomplete tool call(s) were discarded and not run" if tcs else ""
+                note = CONTINUE_PROMPT.format(discarded=discarded)
+                history.append({"role": "user", "text": note})
+                self._record_session({"type": "continuation", "attempt": cutoffs, "text": note})
+                continue
+            cutoffs = 0
+
             asst_msg: dict[str, Any] = {"role": "assistant", "text": resp.get("text") or ""}
             if tcs:
                 asst_msg["tool_calls"] = tcs
-            for key in ("reasoning_details", "anthropic_blocks", "google_parts"):
+            for key in ("reasoning_details", "anthropic_blocks", "google_parts", "openai_items"):
                 if resp.get(key):
                     asst_msg[key] = resp[key]
             history.append(asst_msg)
 
             if not tcs:
-                break
+                return not stop_event.is_set()
 
             async def run_one(idx: int, tc: dict[str, Any]) -> dict[str, Any]:
                 tname = (tc.get("name") or "").strip()
@@ -197,8 +404,8 @@ class MeshAgent:
             if not tool_task.done():
                 tool_task.cancel()
                 await asyncio.gather(tool_task, return_exceptions=True)
-                break
-            results = tool_task.result()
-            history.append({"role": "tool_results", "results": results})
-        else:
-            self._emit_error(f"Reached max_turns ({max_turns}) without a final reply")
+                return False
+            history.append({"role": "tool_results", "results": tool_task.result()})
+
+        self._emit_error(f"Reached max_turns ({max_turns}) without a final reply")
+        return False

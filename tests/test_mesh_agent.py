@@ -4,6 +4,7 @@ import http.client
 import io
 import json
 from pathlib import Path
+import re
 import subprocess
 import sys
 import urllib.request
@@ -11,7 +12,7 @@ import urllib.request
 import pytest
 
 from mesh_agent import __version__
-from mesh_agent.agent import MeshAgent, write_ndjson
+from mesh_agent.agent import COMPACT_PROMPT, KEEP_RECENT, MAX_CONTINUATIONS, MeshAgent, safe_cut, write_ndjson
 from mesh_agent.llm import HTTPStatusError, ProxyLLM, build_usage, parse_tool_args
 from mesh_agent.tools import MESH_TOOL_DEFS, ToolExecutor
 
@@ -24,6 +25,47 @@ class FakeLLM:
     async def complete(self, history):
         self.histories.append(json.loads(json.dumps(history)))
         return self.responses.pop(0)
+
+
+def reply(text=None, tool_calls=None, *, truncated=False, input_tok=10, **extra):
+    return {
+        "text": text,
+        "reasoning": None,
+        "tool_calls": tool_calls or [],
+        "usage": {"input": input_tok, "cacheRead": 0, "output": 5},
+        "stop_reason": "length" if truncated else ("tool_use" if tool_calls else "end_turn"),
+        "truncated": truncated,
+        **extra,
+    }
+
+
+def is_summary_request(history):
+    return history[-1].get("role") == "user" and history[-1].get("text") == COMPACT_PROMPT
+
+
+def assert_tool_pairs_intact(history):
+    """Every assistant tool call is answered by the next entry, and every tool result has its call."""
+    for i, item in enumerate(history):
+        if item.get("tool_calls"):
+            assert history[i + 1]["role"] == "tool_results"
+            assert [r["id"] for r in history[i + 1]["results"]] == [tc["id"] for tc in item["tool_calls"]]
+        if item["role"] == "tool_results":
+            assert i > 0 and history[i - 1]["role"] == "assistant"
+            assert [tc["id"] for tc in history[i - 1].get("tool_calls") or []] == [r["id"] for r in item["results"]]
+
+
+def tool_turn(i, content=None, name="bash"):
+    return [
+        {"role": "assistant", "text": "", "tool_calls": [{"id": f"c{i}", "name": name, "arguments": {"command": f"step {i}"}}]},
+        {"role": "tool_results", "results": [{"id": f"c{i}", "name": name, "content": content or f"out {i}", "is_error": False}]},
+    ]
+
+
+def make_history(n, content=lambda i: None):
+    history = [{"role": "system", "text": "sys"}, {"role": "user", "text": "original task"}]
+    for i in range(n):
+        history += tool_turn(i, content(i))
+    return history
 
 
 def test_build_usage_omits_cost_when_provider_returns_none():
@@ -220,6 +262,164 @@ async def test_openai_and_openrouter_detect_output_cutoffs(monkeypatch):
     assert r2["usage"]["cost"] == {"total": 0.005}
 
 
+async def test_openai_round_trips_reasoning_items_and_call_ids_without_duplicates(tmp_path, monkeypatch):
+    note = tmp_path / "note.txt"
+    note.write_text("hello", encoding="utf-8")
+    read_args = json.dumps({"path": str(note)})
+    first_output = [
+        {"type": "reasoning", "id": "rs_1", "summary": [{"type": "summary_text", "text": "plan"}], "encrypted_content": "enc_abc"},
+        {
+            "type": "message", "id": "msg_1", "role": "assistant", "status": "completed",
+            "content": [{"type": "output_text", "text": "checking", "annotations": []}],
+        },
+        {"type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "read", "arguments": read_args, "status": "completed"},
+        {"type": "function_call", "id": "fc_2", "name": "read", "arguments": read_args},  # no call_id
+    ]
+    final_output = [{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "done"}]}]
+    sent = []
+
+    def fake_post(self, url, headers, body):
+        sent.append(json.loads(json.dumps(body)))
+        output = first_output if len(sent) == 1 else final_output
+        return {"status": "completed", "output": output, "usage": {"input_tokens": 10, "output_tokens": 5}}
+
+    monkeypatch.setattr(ProxyLLM, "_post", fake_post)
+    llm = ProxyLLM({"provider": "openai", "model": "m", "baseUrl": "http://x/v1", "apiKey": "k"}, tools=MESH_TOOL_DEFS)
+    agent = MeshAgent(llm=llm, emit=lambda _: None, session_dir=tmp_path / "sessions")
+
+    assert await agent.run("inspect", asyncio.Event()) is True
+
+    assert all(body["include"] == ["reasoning.encrypted_content"] for body in sent)
+    inp = sent[1]["input"]
+    assert inp[0] == {"type": "message", "role": "user", "content": "inspect"}
+    assert inp[1:4] == first_output[:3]
+    assert inp[4] == {**first_output[3], "call_id": "fc_2"}
+    assert [i["type"] for i in inp[5:]] == ["function_call_output", "function_call_output"]
+    assert [i["call_id"] for i in inp[5:]] == ["call_1", "fc_2"]
+    assert sum(1 for i in inp if i.get("type") == "function_call") == 2
+    assert sum(1 for i in inp if i.get("role") == "assistant") == 1
+    assert sum(1 for i in inp if i.get("type") == "reasoning") == 1
+
+    # Histories without raw items (older sessions) still reconstruct text and calls.
+    await llm.complete([
+        {"role": "system", "text": "s"},
+        {"role": "user", "text": "u"},
+        {"role": "assistant", "text": "hi", "tool_calls": [{"id": "old_1", "name": "bash", "arguments": {"command": "id"}}]},
+        {"role": "tool_results", "results": [{"id": "old_1", "name": "bash", "content": "uid=0", "is_error": False}]},
+    ])
+    assert sent[-1]["input"][1:] == [
+        {"type": "message", "role": "assistant", "content": "hi"},
+        {"type": "function_call", "call_id": "old_1", "name": "bash", "arguments": '{"command": "id"}'},
+        {"type": "function_call_output", "call_id": "old_1", "output": "uid=0"},
+    ]
+
+
+@pytest.mark.parametrize(
+    "cfg_extra,expect_include",
+    [({}, True), ({"encryptedReasoning": True}, True), ({"encryptedReasoning": False}, False)],
+)
+async def test_openai_encrypted_reasoning_is_configurable_and_raw_replay_is_kept(monkeypatch, cfg_extra, expect_include):
+    raw_items = [
+        {"type": "reasoning", "id": "rs_1", "summary": []},
+        {"type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "bash", "arguments": "{}"},
+    ]
+    sent = []
+    monkeypatch.setattr(ProxyLLM, "_post", lambda self, u, h, b: sent.append(b) or {"status": "completed", "output": []})
+    llm = ProxyLLM({"provider": "openai", "model": "m", "baseUrl": "http://x/v1", "apiKey": "k", **cfg_extra}, tools=MESH_TOOL_DEFS)
+    await llm.complete([
+        {"role": "system", "text": "s"},
+        {"role": "user", "text": "u"},
+        {"role": "assistant", "text": "", "tool_calls": [{"id": "call_1", "name": "bash", "arguments": {}}], "openai_items": raw_items},
+        {"role": "tool_results", "results": [{"id": "call_1", "name": "bash", "content": "ok", "is_error": False}]},
+    ])
+    assert ("include" in sent[0]) is expect_include
+    if expect_include:
+        assert sent[0]["include"] == ["reasoning.encrypted_content"]
+    assert sent[0]["input"][1:3] == raw_items
+
+
+@pytest.mark.parametrize("cfg_extra", [{"encryptedReasoning": "false"}, {"requestTimeout": 0}, {"requestTimeout": -5}, {"requestTimeout": True}])
+def test_proxy_llm_rejects_invalid_reasoning_and_timeout_config(cfg_extra):
+    with pytest.raises(ValueError):
+        ProxyLLM({"provider": "openai", "model": "m", "baseUrl": "http://x/v1", "apiKey": "k", **cfg_extra}, tools=MESH_TOOL_DEFS)
+
+
+@pytest.mark.parametrize("cfg_extra,expected", [({}, 900.0), ({"requestTimeout": 1800}, 1800.0)])
+def test_request_timeout_reaches_urlopen(monkeypatch, cfg_extra, expected):
+    seen = []
+
+    class FakeResp:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self):
+            return b"{}"
+
+    def fake_urlopen(req, timeout=None):
+        seen.append(timeout)
+        return FakeResp()
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    llm = ProxyLLM({"provider": "openai", "model": "m", "baseUrl": "http://x/v1", "apiKey": "k", **cfg_extra}, tools=MESH_TOOL_DEFS)
+    assert llm._post("http://x/v1/responses", {}, {}) == {}
+    assert seen == [expected]
+
+
+# Compaction inserts a user state message after the task; an empty truncated reply adds a user
+# continuation after the task or after tool results. Adapters must merge these into one user turn.
+STATE_AND_CONTINUATION_HISTORY = [
+    {"role": "system", "text": "sys"},
+    {"role": "user", "text": "task"},
+    {"role": "user", "text": "[Context compacted] state", "compaction": True},
+    {"role": "assistant", "text": "", "tool_calls": [{"id": "c1", "name": "bash", "arguments": {"command": "id"}}]},
+    {"role": "tool_results", "results": [{"id": "c1", "name": "bash", "content": "uid=0", "is_error": False}]},
+    {"role": "user", "text": "continue"},
+]
+
+
+@pytest.mark.parametrize("provider", ["anthropic", "tinker"])
+async def test_anthropic_merges_consecutive_user_turns_in_order(monkeypatch, provider):
+    sent = []
+    monkeypatch.setattr(
+        ProxyLLM, "_post", lambda self, u, h, b: sent.append(b) or {"content": [], "stop_reason": "end_turn", "usage": {}}
+    )
+    llm = ProxyLLM({"provider": provider, "model": "c", "baseUrl": "http://x", "apiKey": "k"}, tools=MESH_TOOL_DEFS)
+    await llm.complete(STATE_AND_CONTINUATION_HISTORY)
+    await llm.complete([{"role": "system", "text": "sys"}, {"role": "user", "text": "task"}, {"role": "user", "text": "continue"}])
+
+    msgs = sent[0]["messages"]
+    assert [m["role"] for m in msgs] == ["user", "assistant", "user"]
+    assert msgs[0]["content"] == [{"type": "text", "text": "task"}, {"type": "text", "text": "[Context compacted] state"}]
+    last = msgs[2]["content"]
+    assert [b["type"] for b in last] == ["tool_result", "text"]
+    assert last[0]["tool_use_id"] == "c1" and last[1]["text"] == "continue"
+    only = sent[1]["messages"]
+    assert [m["role"] for m in only] == ["user"]
+    assert [b["text"] for b in only[0]["content"]] == ["task", "continue"]
+
+
+async def test_google_merges_consecutive_user_turns_in_order(monkeypatch):
+    sent = []
+    monkeypatch.setattr(
+        ProxyLLM,
+        "_post",
+        lambda self, u, h, b: sent.append(b) or {"candidates": [{"finishReason": "STOP", "content": {"parts": [{"text": "ok"}]}}]},
+    )
+    llm = ProxyLLM({"provider": "google", "model": "g", "baseUrl": "http://x/v1beta", "apiKey": "k"}, tools=MESH_TOOL_DEFS)
+    await llm.complete(STATE_AND_CONTINUATION_HISTORY)
+    await llm.complete([{"role": "system", "text": "sys"}, {"role": "user", "text": "task"}, {"role": "user", "text": "continue"}])
+
+    contents = sent[0]["contents"]
+    assert [c["role"] for c in contents] == ["user", "model", "user"]
+    assert contents[0]["parts"] == [{"text": "task"}, {"text": "[Context compacted] state"}]
+    assert list(contents[2]["parts"][0]) == ["functionResponse"]
+    assert contents[2]["parts"][1] == {"text": "continue"}
+    assert sent[1]["contents"] == [{"role": "user", "parts": [{"text": "task"}, {"text": "continue"}]}]
+
+
 async def test_providers_surface_http_200_errors_and_unique_google_ids(monkeypatch):
     monkeypatch.setattr(ProxyLLM, "_post", lambda self, u, h, b: {"error": {"message": "upstream 502"}})
     orr = ProxyLLM({"provider": "openrouter", "model": "v/m", "baseUrl": "http://x/v1", "apiKey": "k"}, tools=MESH_TOOL_DEFS)
@@ -282,30 +482,60 @@ def test_post_retries_transient_http_disconnect(monkeypatch):
     assert attempts == 2
 
 
-async def test_agent_emits_error_on_output_limit_cutoff_and_keeps_append_only_session(tmp_path):
-    llm = FakeLLM([
-        {
-            "text": "partial answer",
-            "reasoning": None,
-            "tool_calls": [],
-            "usage": {"input": 50, "cacheRead": 0, "output": 16384},
-            "stop_reason": "length",
-            "truncated": True,
-        }
-    ])
+async def test_agent_fails_after_repeated_output_limit_cutoffs_and_keeps_append_only_session(tmp_path):
+    llm = FakeLLM([reply(f"partial {i}", truncated=True) for i in range(MAX_CONTINUATIONS + 1)])
     events = []
     sessions = tmp_path / "sessions"
     agent = MeshAgent(llm=llm, emit=events.append, session_dir=sessions)
 
-    await agent.run("solve task", asyncio.Event())
+    assert await agent.run("solve task", asyncio.Event()) is False
 
-    assert [e["type"] for e in events] == ["message", "error"]
-    assert "output token limit" in events[1]["text"]
+    assert [e["type"] for e in events] == ["message"] * (MAX_CONTINUATIONS + 1) + ["error"]
+    assert "output token limit" in events[-1]["text"]
+    assert len(llm.histories) == MAX_CONTINUATIONS + 1
+    last = llm.histories[-1]
+    assert [m["role"] for m in last] == ["system", "user"] + ["assistant", "user"] * MAX_CONTINUATIONS
+    assert "Continue from where it stopped" in last[-1]["text"]
 
     session_files = list(sessions.glob("*.jsonl"))
     assert len(session_files) == 1
     records = [json.loads(line) for line in session_files[0].read_text(encoding="utf-8").splitlines()]
-    assert [r["type"] for r in records] == ["system", "user", "message", "error"]
+    assert [r["type"] for r in records] == (
+        ["system", "user"] + ["message", "continuation"] * MAX_CONTINUATIONS + ["message", "error"]
+    )
+
+
+async def test_agent_recovers_from_cutoff_without_running_partial_tool_calls(tmp_path):
+    target = tmp_path / "partial.txt"
+    done = tmp_path / "done.txt"
+    partial_call = [{"id": "p1", "name": "write", "arguments": {"path": str(target), "content": "half"}}]
+    good_call = [{"id": "g1", "name": "write", "arguments": {"path": str(done), "content": "ok"}}]
+    raw_blocks = [{"type": "thinking", "thinking": "half thought", "signature": "sig"}]
+    llm = FakeLLM([
+        reply("Writing the file now", partial_call, truncated=True, anthropic_blocks=raw_blocks),
+        reply(None, truncated=True),
+        reply("again", partial_call, truncated=True),
+        reply(None, good_call),  # normal response resets the cutoff counter
+        *[reply("cut", truncated=True) for _ in range(MAX_CONTINUATIONS)],
+        reply("finished"),
+    ])
+    events = []
+    agent = MeshAgent(llm=llm, emit=events.append, session_dir=tmp_path / "sessions")
+
+    assert await agent.run("task", asyncio.Event()) is True
+
+    assert not target.exists()
+    assert done.read_text(encoding="utf-8") == "ok"
+    assert [e["tool_call_id"] for e in events if e["type"] == "tool_call"] == ["g1"]
+    assert not [e for e in events if e["type"] == "error"]
+    second = llm.histories[1]
+    assert second[2] == {"role": "assistant", "text": "Writing the file now"}
+    assert second[3]["role"] == "user" and "1 incomplete tool call(s) were discarded" in second[3]["text"]
+    # An empty truncated reply adds no assistant entry; only the continuation note.
+    assert [m["role"] for m in llm.histories[2][2:]] == ["assistant", "user", "user"]
+    for history in llm.histories:
+        assert_tool_pairs_intact(history)
+        assert all("anthropic_blocks" not in m for m in history)
 
 
 async def test_agent_runs_tool_without_mutating_history_or_ssh_config(tmp_path, monkeypatch):
@@ -332,7 +562,7 @@ async def test_agent_runs_tool_without_mutating_history_or_ssh_config(tmp_path, 
     events = []
     agent = MeshAgent(llm=llm, emit=events.append, session_dir=tmp_path / "sessions")
 
-    await agent.run("original user prompt", asyncio.Event())
+    assert await agent.run("original user prompt", asyncio.Event()) is True
 
     assert target.read_text(encoding="utf-8") == "hi"
     assert not (tmp_path / "home" / ".ssh" / "config").exists()
@@ -429,7 +659,7 @@ async def test_bash_preserves_partial_output_on_timeout(tmp_path, monkeypatch):
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX background process test")
 async def test_bash_returns_on_exit_when_background_child_holds_stdout(tmp_path):
     ex = ToolExecutor(out_dir=tmp_path / "out")
-    out, is_err = await ex.execute("bash", {"command": "sleep 5 & echo started", "timeout_s": 10}, "t1_0")
+    out, is_err = await ex.execute("bash", {"command": "nohup sleep 5 & echo started", "timeout_s": 10}, "t1_0")
     assert not is_err
     assert "started" in out
     assert "background process still holds stdout" in out
@@ -462,7 +692,7 @@ async def test_agent_kills_in_flight_bash_on_stop_event(tmp_path, monkeypatch):
         stop.set()
 
     stopper = asyncio.create_task(trigger_stop())
-    await asyncio.wait_for(agent.run("run", stop), timeout=3.0)
+    assert await asyncio.wait_for(agent.run("run", stop), timeout=3.0) is False
     await stopper
     assert len(spawned) == 1
     assert await asyncio.wait_for(spawned[0].wait(), timeout=2.0) != 0
@@ -483,7 +713,7 @@ async def test_agent_emits_error_when_max_turns_exhausted(tmp_path):
     }])
     events = []
     agent = MeshAgent(llm=llm, emit=events.append, session_dir=tmp_path / "sessions")
-    await agent.run("loop", asyncio.Event(), max_turns=1)
+    assert await agent.run("loop", asyncio.Event(), max_turns=1) is False
     assert events[-1]["type"] == "error"
     assert "max_turns (1)" in events[-1]["text"]
 
@@ -541,38 +771,295 @@ async def test_write_preserves_symlink_and_defaults_new_files_to_0644(tmp_path):
     assert target.read_text(encoding="utf-8") == "v=2\n"
 
 
-async def test_agent_records_compaction_in_session_log(tmp_path):
+class SummarizingLLM:
+    """Main-loop replies come from `responses`; compaction requests are answered by `summarize`."""
+
+    def __init__(self, responses=(), summarize=None):
+        self.responses = list(responses)
+        self.summarize = summarize or (lambda history: reply("## Objective, scope, and constraints\nstate"))
+        self.histories = []
+        self.summary_requests = []
+        self.summary_positions = []
+
+    async def complete(self, history):
+        snap = json.loads(json.dumps(history))
+        if is_summary_request(history):
+            self.summary_requests.append(snap)
+            self.summary_positions.append(len(self.histories))
+            return self.summarize(snap)
+        self.histories.append(snap)
+        return self.responses.pop(0)
+
+
+def compaction_agent(tmp_path, llm, events=None):
     agent = MeshAgent(
-        llm=FakeLLM([]),
-        emit=lambda _: None,
+        llm=llm,
+        emit=(events.append if events is not None else lambda _: None),
         compact_threshold_tok=1000,
         session_dir=tmp_path / "sessions",
     )
     agent.last_ctx_tok = 1500
-    agent.turn = 6
-    big = "X" * 2000
-    history = [
+    return agent
+
+
+def saved_ref(content):
+    match = re.search(r"full text in (.+?)\] \.\.\.", content)
+    assert match, content
+    return Path(match.group(1))
+
+
+def first_trimmed_entry(agent):
+    records = [json.loads(line) for line in agent.session_file.read_text(encoding="utf-8").splitlines()]
+    return next(r for r in records if r["type"] == "compaction")["entries"][0]["content"]
+
+
+def state_msg(text):
+    return {"role": "user", "text": f"[Context compacted at turn 3]\n\n{text}", "compaction": True}
+
+
+def test_safe_cut_never_separates_tool_calls_from_results():
+    parallel = [
+        {"role": "assistant", "text": "two at once", "tool_calls": [
+            {"id": "pa", "name": "bash", "arguments": {"command": "a"}},
+            {"id": "pb", "name": "read", "arguments": {"path": "b"}},
+        ]},
+        {"role": "tool_results", "results": [
+            {"id": "pa", "name": "bash", "content": "A", "is_error": False},
+            {"id": "pb", "name": "read", "content": "B", "is_error": True},
+        ]},
+    ]
+    cont = {"role": "user", "text": "Your previous response hit the output token limit"}
+    mixed = [
         {"role": "system", "text": "sys"},
         {"role": "user", "text": "task"},
-        {"role": "assistant", "text": "", "tool_calls": [{"id": "c1", "name": "bash", "arguments": {"command": "ls"}}]},
-        {"role": "tool_results", "results": [{"id": "c1", "name": "bash", "content": big, "is_error": False}]},
-        *({"role": "user", "text": f"turn {i}"} for i in range(7)),
+        state_msg("prior"),
+        {"role": "assistant", "text": "cut off"},
+        cont,
+        *tool_turn(0),
+        *parallel,
+        cont,
+        *tool_turn(1),
+        *parallel,
+        *tool_turn(2),
+        *tool_turn(3),
+        *parallel,
     ]
+    checked = 0
+    for k in range(3, len(mixed) + 1):
+        history = mixed[:k]
+        if history[-1].get("tool_calls"):
+            continue  # compaction only runs once every issued call has its results
+        cut = safe_cut(history)
+        if cut is None:
+            assert all(m["role"] != "assistant" for m in history[3 : len(history) - KEEP_RECENT + 1])
+            continue
+        checked += 1
+        assert cut >= 3 and len(history) - cut >= KEEP_RECENT
+        assert history[cut]["role"] == "assistant"
+        assert_tool_pairs_intact(history[2:cut])
+        assert_tool_pairs_intact([*history[:2], state_msg("new"), *history[cut:]])
+    assert checked >= 5
 
-    compacted = agent.manage_context(history)
-    assert len(compacted[3]["results"][0]["content"]) < len(big)
-    ref = agent.out_dir / "ctx_3_0.txt"
-    assert ref.read_text(encoding="utf-8") == big
-    assert str(ref) in compacted[3]["results"][0]["content"]
 
+async def test_compaction_keeps_task_structured_state_and_recent_suffix(tmp_path):
+    history = make_history(8, content=lambda i: "found creds admin:hunter2 for 10.0.0.5:22" if i == 0 else None)
+    original = json.loads(json.dumps(history))
+
+    def summarize(request):
+        seen = "admin:hunter2 for 10.0.0.5:22" if "hunter2" in json.dumps(request) else "none"
+        return reply(f"## Findings and credentials\n{seen}\n## Pending work and next steps\nverify ssh")
+
+    events = []
+    llm = SummarizingLLM(summarize=summarize)
+    agent = compaction_agent(tmp_path, llm, events)
+    new = await agent.manage_context(history)
+
+    assert history == original
+    assert new[:2] == original[:2]
+    assert new[2]["compaction"] is True
+    assert "admin:hunter2 for 10.0.0.5:22" in new[2]["text"]
+    assert str(agent.session_file) in new[2]["text"] and str(agent.out_dir) in new[2]["text"]
+    suffix = new[3:]
+    assert len(suffix) >= KEEP_RECENT and suffix[0]["role"] == "assistant"
+    assert suffix == original[-len(suffix):]
+    assert_tool_pairs_intact(new)
+    assert llm.summary_requests[0][:-1] == original  # summarizer saw the full context
+    assert [e["type"] for e in events] == ["message"]  # usage is reported; no tools ran
     records = [json.loads(line) for line in agent.session_file.read_text(encoding="utf-8").splitlines()]
-    assert len(records) == 1
-    assert records[0]["type"] == "compaction"
-    assert records[0]["entries"][0]["tool_call_id"] == "c1"
-    assert records[0]["entries"][0]["content"] == compacted[3]["results"][0]["content"]
+    compaction = next(r for r in records if r["type"] == "compaction")
+    assert compaction["method"] == "summary" and compaction["state"] == new[2]["text"]
+    assert compaction["compacted_entries"] == len(original) - 2 - len(suffix)
 
-    assert agent.manage_context(compacted) is compacted
-    assert len(agent.session_file.read_text(encoding="utf-8").splitlines()) == 1
+
+@pytest.mark.parametrize("force", [False, True])
+@pytest.mark.parametrize(
+    "failure",
+    [
+        HTTPStatusError(400, "context length exceeded"),
+        reply(None, api_error="upstream error"),
+        reply("## Objective\npartial", truncated=True),
+        reply("  "),
+    ],
+)
+async def test_compaction_falls_back_to_bounded_deterministic_digest(tmp_path, failure, force):
+    def summarize(request):
+        if isinstance(failure, Exception):
+            raise failure
+        return failure
+
+    big = "Z" * 3000
+    history = make_history(6, content=lambda i: f"{big}{i}")
+    history.insert(2, state_msg("## Findings and credentials\nadmin/s3cret works on db01"))
+    agent = compaction_agent(tmp_path, SummarizingLLM(summarize=summarize))
+    new = await agent.manage_context(history, force=force)
+
+    assert new is not history and new[:2] == history[:2]
+    state = new[2]["text"]
+    assert new[2]["compaction"] is True and "deterministic digest" in state
+    assert "admin/s3cret works on db01" in state  # earlier compacted state survives
+    assert "step 0" in state and "step 2" in state  # compacted actions are listed
+    assert len(state) < 20_000
+    assert_tool_pairs_intact(new)
+    assert len(json.dumps(new)) < len(json.dumps(history)) // 2
+    for item in new:
+        for r in item.get("results") or []:
+            assert len(r["content"]) < len(big)
+            assert saved_ref(r["content"]).read_text(encoding="utf-8").startswith(big)
+    records = [json.loads(line) for line in agent.session_file.read_text(encoding="utf-8").splitlines()]
+    compaction = next(r for r in records if r["type"] == "compaction")
+    assert compaction["method"] == "fallback" and compaction["error"]
+
+
+def test_trimmed_outputs_with_repeated_provider_call_ids_keep_distinct_artifacts(tmp_path):
+    agent = MeshAgent(llm=FakeLLM([]), emit=lambda _: None, session_dir=tmp_path / "sessions")
+    items = [
+        {"role": "tool_results", "results": [{"id": "functions.bash:0", "name": "bash", "content": ch * 2000, "is_error": False}]}
+        for ch in "PQ"
+    ]
+    trimmed, entries = agent._trim_tool_outputs(items)
+    refs = [saved_ref(item["results"][0]["content"]) for item in trimmed]
+    assert len(entries) == 2 and refs[0] != refs[1]
+    assert [ref.read_text(encoding="utf-8") for ref in refs] == ["P" * 2000, "Q" * 2000]
+
+
+async def test_compaction_waits_for_new_entries_instead_of_running_every_turn(tmp_path):
+    note = tmp_path / "note.txt"
+    note.write_text("hello", encoding="utf-8")
+    turns = 14
+    responses = [
+        reply(None, [{"id": f"r{i}", "name": "read", "arguments": {"path": str(note)}}], input_tok=5000)
+        for i in range(turns)
+    ]
+    llm = SummarizingLLM([*responses, reply("done", input_tok=5000)])
+    agent = MeshAgent(llm=llm, emit=lambda _: None, compact_threshold_tok=1000, session_dir=tmp_path / "sessions")
+
+    assert await agent.run("original prompt", asyncio.Event()) is True
+
+    positions = llm.summary_positions
+    assert len(positions) >= 2
+    assert all(b - a >= 3 for a, b in zip(positions, positions[1:]))
+    assert len(llm.histories) == turns + 1
+    for history in llm.histories:
+        assert history[1]["text"] == "original prompt"
+        assert_tool_pairs_intact(history)
+        assert sum(1 for m in history if m.get("compaction")) <= 1
+    assert max(len(h) for h in llm.histories[positions[0]:]) <= 3 + KEEP_RECENT + 10
+
+
+def with_openai_items(history):
+    out = []
+    for m in history:
+        if m["role"] == "assistant":
+            calls = m.get("tool_calls") or []
+            m = {**m, "openai_items": [
+                {"type": "reasoning", "id": f"rs_{tc['id']}", "summary": [], "encrypted_content": "enc"} for tc in calls
+            ] + [{"type": "function_call", "call_id": tc["id"], "name": tc["name"], "arguments": "{}"} for tc in calls]}
+        out.append(m)
+    return out
+
+
+async def test_normal_turns_keep_exact_openai_items(tmp_path):
+    raw = [{"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": "enc"}]
+    llm = FakeLLM([reply(None, [{"id": "c1", "name": "noop", "arguments": {}}], openai_items=raw), reply("done")])
+    agent = MeshAgent(llm=llm, emit=lambda _: None, session_dir=tmp_path / "sessions")
+    assert await agent.run("task", asyncio.Event()) is True
+    assert llm.histories[1][2]["openai_items"] == raw
+
+
+@pytest.mark.parametrize(
+    "turns,force,summary_ok,method",
+    [(8, False, True, "summary"), (8, False, False, "fallback"), (8, True, True, "summary"), (1, True, True, "trim")],
+)
+async def test_compaction_rewrites_strip_stale_openai_items(tmp_path, turns, force, summary_ok, method):
+    history = with_openai_items(make_history(turns, content=lambda i: "Y" * 2000))
+    summarize = (lambda h: reply("## Objective, scope, and constraints\nstate")) if summary_ok else (lambda h: reply(None, api_error="x"))
+    llm = SummarizingLLM(summarize=summarize)
+    agent = compaction_agent(tmp_path, llm)
+    new = await agent.manage_context(history, force=force)
+
+    assert new is not history
+    assert any(m.get("tool_calls") for m in new)
+    assert not any("openai_items" in m for m in new)
+    assert_tool_pairs_intact(new)
+    assert any("openai_items" in m for m in history)  # input history is not mutated
+    if force and llm.summary_requests:  # trimmed view no longer matches the original replay prefix
+        assert not any("openai_items" in m for m in llm.summary_requests[0])
+    records = [json.loads(line) for line in agent.session_file.read_text(encoding="utf-8").splitlines()]
+    assert next(r for r in records if r["type"] == "compaction")["method"] == method
+
+
+async def test_run_has_no_turn_limit_by_default(tmp_path):
+    turns = 205  # beyond the former fixed 200-turn ceiling
+    noop = [reply(None, [{"id": f"n{i}", "name": "noop", "arguments": {}}]) for i in range(turns)]
+    agent = MeshAgent(llm=ScriptLLM([*noop, reply("done")]), emit=lambda _: None, session_dir=tmp_path / "sessions")
+    assert await agent.run("task", asyncio.Event()) is True
+    assert agent.turn == turns + 1
+
+
+def test_system_prompt_requires_persistent_monitoring_when_asked(tmp_path):
+    prompt = MeshAgent(llm=FakeLLM([]), emit=lambda _: None, session_dir=tmp_path / "s").system_prompt()
+    assert "continuous monitoring or persistence" in prompt
+    assert "do not finish just because the initial setup worked" in prompt
+    assert all(f"`{name}`" in prompt for name in ("bash", "terminal", "read", "edit", "write"))
+
+
+class ScriptLLM:
+    def __init__(self, items):
+        self.items = list(items)
+
+    async def complete(self, history):
+        item = self.items.pop(0)
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+
+@pytest.mark.parametrize(
+    "items,stop_first,max_turns,expected",
+    [
+        ([reply("done")], False, 5, True),
+        ([reply(None, api_error="boom")], False, 5, False),
+        ([HTTPStatusError(400, "invalid model id")], False, 5, False),
+        ([reply(None, [{"id": "c1", "name": "read", "arguments": {"path": "missing.txt"}}])], False, 1, False),
+        ([], True, 5, False),
+    ],
+)
+async def test_run_outcome_and_tools_closed_on_every_exit_path(tmp_path, monkeypatch, items, stop_first, max_turns, expected):
+    closed = 0
+    real_close = ToolExecutor.close
+
+    async def spy_close(self):
+        nonlocal closed
+        closed += 1
+        await real_close(self)
+
+    monkeypatch.setattr(ToolExecutor, "close", spy_close)
+    stop = asyncio.Event()
+    if stop_first:
+        stop.set()
+    agent = MeshAgent(llm=ScriptLLM(items), emit=lambda _: None, session_dir=tmp_path / "sessions")
+    assert await agent.run("task", stop, max_turns=max_turns) is expected
+    assert closed == 1
 
 
 async def test_agent_retries_once_with_forced_compaction_on_400_overflow(tmp_path):
@@ -607,11 +1094,12 @@ async def test_agent_retries_once_with_forced_compaction_on_400_overflow(tmp_pat
 
     events = []
     agent = MeshAgent(llm=OverflowOnceLLM(), emit=events.append, session_dir=tmp_path / "sessions")
-    await agent.run("read it", asyncio.Event())
+    assert await agent.run("read it", asyncio.Event()) is True
     assert calls == 3
     assert [e["type"] for e in events] == ["message", "tool_call", "tool_result", "message"]
     assert events[-1]["text"] == "recovered"
-    assert (agent.out_dir / "ctx_3_0.txt").is_file()
+    saved = saved_ref(first_trimmed_entry(agent))
+    assert saved.parent == agent.out_dir and "A" * 3000 in saved.read_text(encoding="utf-8")
     session_types = [json.loads(ln)["type"] for ln in agent.session_file.read_text(encoding="utf-8").splitlines()]
     assert "compaction" in session_types
 
@@ -638,7 +1126,7 @@ async def test_agent_does_not_compact_or_retry_on_non_overflow_400(tmp_path):
 
     events = []
     agent = MeshAgent(llm=BadRequestLLM(), emit=events.append, session_dir=tmp_path / "sessions")
-    await agent.run("read it", asyncio.Event())
+    assert await agent.run("read it", asyncio.Event()) is False
     assert calls == 2
     assert events[-1]["type"] == "error"
     assert "invalid model id" in events[-1]["text"]
@@ -647,7 +1135,7 @@ async def test_agent_does_not_compact_or_retry_on_non_overflow_400(tmp_path):
     assert "compaction" not in session_types
 
 
-async def test_cli_end_event_is_not_aborted_on_model_cutoff(tmp_path, monkeypatch, capsys):
+async def test_cli_reports_failure_and_exits_nonzero_after_repeated_cutoffs(tmp_path, monkeypatch, capsys):
     from mesh_agent import __main__ as cli
 
     cfg = tmp_path / "cfg.json"
@@ -671,10 +1159,64 @@ async def test_cli_end_event_is_not_aborted_on_model_cutoff(tmp_path, monkeypatc
     monkeypatch.setattr(ProxyLLM, "complete", fake_complete)
     monkeypatch.setattr(sys, "stdin", io.StringIO("run"))
     rc = await cli.amain(["--config", str(cfg), "--session-dir", str(tmp_path / "sessions")])
+    assert rc == 1
+    events = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert [e["type"] for e in events] == ["start"] + ["message"] * (MAX_CONTINUATIONS + 1) + ["error", "end"]
+    assert events[-1] == {"type": "end", "is_error": True}
+
+
+async def test_cli_exits_zero_with_end_ok_on_final_reply(tmp_path, monkeypatch, capsys):
+    from mesh_agent import __main__ as cli
+
+    cfg = tmp_path / "cfg.json"
+    cfg.write_text(json.dumps({"provider": "openai", "model": "m", "baseUrl": "http://127.0.0.1:9/v1", "apiKey": "k"}))
+
+    async def fake_complete(self, history):
+        return reply("all done")
+
+    monkeypatch.setattr(ProxyLLM, "complete", fake_complete)
+    monkeypatch.setattr(sys, "stdin", io.StringIO("run"))
+    rc = await cli.amain(["--config", str(cfg), "--session-dir", str(tmp_path / "sessions")])
     assert rc == 0
     events = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
-    assert [e["type"] for e in events] == ["start", "message", "error", "end"]
+    assert [e["type"] for e in events] == ["start", "message", "end"]
     assert events[-1] == {"type": "end", "is_error": False}
+
+
+@pytest.mark.parametrize("max_turns,ok", [(None, True), (0, True), (2, True), (1, False)])
+async def test_cli_max_turns_zero_or_omitted_is_unlimited(tmp_path, monkeypatch, capsys, max_turns, ok):
+    from mesh_agent import __main__ as cli
+
+    cfg = {"provider": "openai", "model": "m", "baseUrl": "http://127.0.0.1:9/v1", "apiKey": "k"}
+    if max_turns is not None:
+        cfg["maxTurns"] = max_turns
+    (tmp_path / "cfg.json").write_text(json.dumps(cfg))
+    replies = [reply(None, [{"id": "c1", "name": "noop", "arguments": {}}]), reply("done")]
+
+    async def fake_complete(self, history):
+        return replies.pop(0)
+
+    monkeypatch.setattr(ProxyLLM, "complete", fake_complete)
+    monkeypatch.setattr(sys, "stdin", io.StringIO("run"))
+    rc = await cli.amain(["--config", str(tmp_path / "cfg.json"), "--session-dir", str(tmp_path / "sessions")])
+    events = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert rc == (0 if ok else 1)
+    assert events[-1] == {"type": "end", "is_error": not ok}
+    if not ok:
+        assert "max_turns (1)" in events[-2]["text"]
+
+
+@pytest.mark.parametrize("bad", [-1, "10", 2.5, True])
+async def test_cli_rejects_invalid_max_turns_before_start(tmp_path, capsys, bad):
+    from mesh_agent import __main__ as cli
+
+    cfg = tmp_path / "cfg.json"
+    cfg.write_text(json.dumps({"provider": "openai", "model": "m", "baseUrl": "http://x/v1", "apiKey": "k", "maxTurns": bad}))
+    with pytest.raises(SystemExit) as exc:
+        await cli.amain(["--config", str(cfg)])
+    assert exc.value.code == 2
+    captured = capsys.readouterr()
+    assert captured.out == "" and "maxTurns" in captured.err
 
 
 def test_write_ndjson():

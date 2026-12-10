@@ -2,9 +2,12 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import codecs
+import math
 import os
 from pathlib import Path
 import shlex
+import shutil
 import signal
 import stat
 import subprocess
@@ -12,18 +15,23 @@ import tempfile
 from typing import Any
 
 
+_TERMINAL_ACTIONS = ("start", "send", "poll", "stop")
+_TERMINAL_BACKLOG = 256 * 1024  # reader pauses (kernel PTY buffer applies backpressure) beyond this
+_TERMINAL_QUIET_S = 0.05  # output-free interval that ends a wait once some output arrived
+
+
 MESH_TOOL_DEFS: list[dict[str, Any]] = [
     {
         "name": "bash",
         "description": (
             "Execute a bash command and return combined stdout/stderr and exit code. "
-            "Set timeout_s (1 to 600, default 120) per command."
+            "Set timeout_s (default 120, no upper limit) per command."
         ),
         "parameters": {
             "type": "object",
             "properties": {
                 "command": {"type": "string", "description": "Bash command or script to execute."},
-                "timeout_s": {"type": "integer", "description": "Command timeout in seconds (1 to 600, default 120)."},
+                "timeout_s": {"type": "integer", "description": "Command timeout in seconds (default 120, no upper limit)."},
             },
             "required": ["command"],
         },
@@ -78,6 +86,26 @@ MESH_TOOL_DEFS: list[dict[str, Any]] = [
             "required": ["path", "content"],
         },
     },
+    {
+        "name": "terminal",
+        "description": (
+            "Persistent interactive terminal sessions backed by a real PTY (POSIX only). "
+            "start creates a named session running command (default bash); send writes literal input "
+            "(include a trailing newline yourself); poll returns only new output; stop kills the session's "
+            "process group. timeout_s is the maximum time to wait for output, not a process lifetime."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": list(_TERMINAL_ACTIONS), "description": "Operation to perform."},
+                "session": {"type": "string", "description": "Caller-chosen nonempty session name."},
+                "command": {"type": "string", "description": "For start: command to run (default bash)."},
+                "input": {"type": "string", "description": "For send: literal text to write; no newline is added."},
+                "timeout_s": {"type": "number", "description": "Maximum seconds to wait for output (default 1)."},
+            },
+            "required": ["action", "session"],
+        },
+    },
 ]
 
 
@@ -113,11 +141,157 @@ def _ssh_run(target: str, script: str, timeout_s: float = 20.0) -> tuple[int, by
         return 1, b"", f"ssh error: {exc}"
 
 
+class _Terminal:
+    """One PTY-backed process. Output is buffered (bounded) until a call takes it."""
+
+    def __init__(self, name: str, proc: subprocess.Popen[bytes], master: int, loop: asyncio.AbstractEventLoop) -> None:
+        self.name = name
+        self.proc = proc
+        self.master = master
+        self.loop = loop
+        self.lock = asyncio.Lock()
+        self.activity = asyncio.Event()
+        self.pending = bytearray()
+        self.decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        self.eof = False
+        self.paused = False
+        self.closing = False
+        self.closed = False
+        loop.add_reader(master, self.read_available)
+
+    def _remove_reader(self) -> None:
+        try:
+            self.loop.remove_reader(self.master)
+        except (OSError, ValueError, RuntimeError):
+            pass
+
+    def read_available(self, drain: bool = False) -> None:
+        """Move readable PTY bytes into the backlog; pause the reader when the backlog is full."""
+        while not self.eof and len(self.pending) < _TERMINAL_BACKLOG:
+            try:
+                data = os.read(self.master, 65536)
+            except BlockingIOError:
+                break
+            except OSError:  # EIO: every slave end is closed
+                data = b""
+            if not data:
+                self.eof = True
+                self._remove_reader()
+                break
+            self.pending += data
+            self.activity.set()
+            if not drain:
+                break
+        if not self.eof and not self.paused and len(self.pending) >= _TERMINAL_BACKLOG:
+            self.paused = True
+            self._remove_reader()
+        self.activity.set()
+
+    def exit_code(self) -> int | None:
+        return self.proc.poll()
+
+    async def wait_output(self, timeout_s: float) -> None:
+        """Wait up to timeout_s for output; once output arrives, return after a short quiet period."""
+        deadline = self.loop.time() + timeout_s
+        self.read_available(drain=True)
+        while not self.closing:
+            if self.exit_code() is not None:
+                self.read_available(drain=True)
+                return
+            remaining = deadline - self.loop.time()
+            if remaining <= 0 or len(self.pending) >= _TERMINAL_BACKLOG:
+                return
+            have_output = bool(self.pending)
+            self.activity.clear()
+            try:
+                await asyncio.wait_for(
+                    self.activity.wait(), timeout=min(remaining, _TERMINAL_QUIET_S if have_output else 0.05)
+                )
+            except asyncio.TimeoutError:
+                if have_output:
+                    return
+
+    def take(self) -> str:
+        data = bytes(self.pending)
+        self.pending.clear()
+        if self.paused and not self.eof:
+            self.paused = False
+            try:
+                self.loop.add_reader(self.master, self.read_available)
+            except (OSError, ValueError, RuntimeError):
+                pass
+        return self.decoder.decode(data, final=self.eof and not self.pending)
+
+    async def write(self, data: bytes, timeout_s: float) -> int:
+        """Write as much of data as the PTY accepts before the deadline; return bytes written."""
+        deadline = self.loop.time() + max(1.0, timeout_s)
+        view = memoryview(data)
+        while view:
+            try:
+                n = os.write(self.master, view)
+                view = view[n:]
+            except BlockingIOError:
+                if self.closing or self.loop.time() >= deadline:
+                    break
+                await asyncio.sleep(0.01)
+        return len(data) - len(view)
+
+    def signal_group(self, sig: int) -> None:
+        try:
+            os.killpg(self.proc.pid, sig)
+        except OSError:
+            pass
+
+    async def terminate(self) -> str:
+        """Kill the whole process group, drain final output, release the PTY. Idempotent."""
+        self.closing = True
+        self.activity.set()
+        async with self.lock:
+            if self.closed:
+                return ""
+            try:
+                self.signal_group(signal.SIGHUP)
+                self.signal_group(signal.SIGTERM)
+                for _ in range(50):
+                    if self.exit_code() is not None:
+                        break
+                    await asyncio.sleep(0.02)
+            finally:
+                self.signal_group(signal.SIGKILL)  # also reaps stragglers after the leader exited
+                try:
+                    self.proc.wait(timeout=2.0)
+                except subprocess.TimeoutExpired:
+                    pass
+                self.read_available(drain=True)
+                self._remove_reader()
+                try:
+                    os.close(self.master)
+                except OSError:
+                    pass
+                self.eof = True
+                self.closed = True
+            return self.take()
+
+
 class ToolExecutor:
     def __init__(self, *, out_dir: Path, output_cap: int = 16384) -> None:
         self.out_dir = out_dir
         self.out_dir.mkdir(parents=True, exist_ok=True)
         self.output_cap = max(4096, int(output_cap))
+        self._terminals: dict[str, _Terminal] = {}
+        self._starting_terminals: set[str] = set()
+
+    async def close(self) -> None:
+        """Stop every terminal session. Safe to call repeatedly."""
+        terminals = list(self._terminals.values())
+        await asyncio.gather(*(self._stop_terminal(t) for t in terminals), return_exceptions=True)
+
+    async def _stop_terminal(self, term: _Terminal) -> str:
+        try:
+            return await term.terminate()
+        finally:
+            if term.closed and self._terminals.get(term.name) is term:
+                del self._terminals[term.name]
 
     def spill_if_needed(self, text: str, tag: str) -> str:
         raw = text.encode("utf-8", errors="replace")
@@ -195,7 +369,7 @@ class ToolExecutor:
     async def exec_bash(self, command: str, timeout_s: int, tag: str) -> tuple[str, bool]:
         if not command.strip():
             return "error: empty command", True
-        to_s = max(1, min(600, int(timeout_s or 120)))
+        to_s = max(1, int(timeout_s or 120))
         kwargs: dict[str, Any] = {
             "stdin": asyncio.subprocess.DEVNULL,
             "stdout": asyncio.subprocess.PIPE,
@@ -213,8 +387,15 @@ class ToolExecutor:
         reader = asyncio.create_task(_pump(proc.stdout, chunks))
         timed_out = False
         try:
+            async def wait_for_shell() -> None:
+                # asyncio's Process.wait() may also wait for inherited pipes to close.
+                # returncode changes when the direct child exits, even if a background
+                # grandchild still holds stdout open.
+                while proc.returncode is None:
+                    await asyncio.sleep(0.05)
+
             try:
-                await asyncio.wait_for(proc.wait(), timeout=to_s)
+                await asyncio.wait_for(wait_for_shell(), timeout=to_s)
             except asyncio.TimeoutError:
                 timed_out = True
                 _kill_group(proc)
@@ -227,6 +408,12 @@ class ToolExecutor:
             if held_open:
                 reader.cancel()
             await asyncio.gather(reader, return_exceptions=True)
+            if held_open:
+                # The direct child has exited. asyncio has no public detach API;
+                # close only its pipe transport so it cannot die with a closed loop.
+                proc._transport.close()
+            if not held_open and proc.returncode is not None:
+                await proc.wait()
         except BaseException:
             if proc.returncode is None:
                 _kill_group(proc)
@@ -362,6 +549,122 @@ class ToolExecutor:
         except (TypeError, ValueError) as exc:
             raise ValueError(f"{name} must be an integer, got {value!r}") from exc
 
+    @staticmethod
+    def _parse_float(value: Any, default: float, name: str) -> float:
+        if value is None or value == "":
+            return default
+        if isinstance(value, bool):
+            raise ValueError(f"{name} must be a number, got {value!r}")
+        try:
+            number = float(value)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"{name} must be a number, got {value!r}") from exc
+        if not math.isfinite(number):
+            raise ValueError(f"{name} must be a finite number, got {value!r}")
+        return max(0.0, number)
+
+    def _render_terminal(self, term: _Terminal, text: str, tag: str) -> str:
+        body = self.spill_if_needed(text, tag) if text else "(no new output)"
+        code = term.exit_code()
+        state = "running" if code is None else f"exited with code {code}"
+        return f"{body}\n[session {term.name}: {state}]"
+
+    async def exec_terminal(self, args: dict[str, Any], tag: str) -> tuple[str, bool]:
+        action = args.get("action")
+        if action not in _TERMINAL_ACTIONS:
+            return f"error: invalid action {action!r} (expected one of: {', '.join(_TERMINAL_ACTIONS)})", True
+        session = args.get("session")
+        if not isinstance(session, str) or not session.strip():
+            return "error: session must be a nonempty string", True
+        timeout_s = self._parse_float(args.get("timeout_s"), 1.0, "timeout_s")
+
+        if action == "start":
+            return await self._terminal_start(session, str(args.get("command") or "bash"), timeout_s, tag)
+
+        term = self._terminals.get(session)
+        if action == "stop":
+            if term is None:
+                return f"session {session} not found (already stopped)", False
+            text = await self._stop_terminal(term)
+            return self.spill_if_needed(f"{text}\n[session {session}: stopped]".strip(), tag), False
+
+        if term is None:
+            return f"error: unknown session {session!r}", True
+        input_text = args.get("input")
+        if action == "send" and not isinstance(input_text, str):
+            return "error: send requires string input", True
+        async with term.lock:
+            if term.closed or term.closing:
+                return f"error: session {session!r} is stopped", True
+            if action == "send":
+                if term.exit_code() is not None:
+                    term.read_available(drain=True)
+                    return self._render_terminal(term, term.take(), tag) + "\nerror: process has exited; input not sent", True
+                data = input_text.encode("utf-8")
+                try:
+                    written = await term.write(data, timeout_s)
+                except OSError as exc:
+                    return f"error: write to session {session!r} failed: {exc}", True
+                if written < len(data):
+                    return f"error: only {written} bytes of input were accepted by session {session!r}", True
+            await term.wait_output(timeout_s)
+            return self._render_terminal(term, term.take(), tag), False
+
+    async def _terminal_start(self, session: str, command: str, timeout_s: float, tag: str) -> tuple[str, bool]:
+        if session in self._terminals or session in self._starting_terminals:
+            return f"error: session {session!r} already exists", True
+        self._starting_terminals.add(session)
+        try:
+            return await self._start_terminal(session, command, timeout_s, tag)
+        finally:
+            self._starting_terminals.discard(session)
+
+    async def _start_terminal(self, session: str, command: str, timeout_s: float, tag: str) -> tuple[str, bool]:
+        if os.name != "posix":
+            return f"error: terminal requires a POSIX platform with PTY support (os.name={os.name!r})", True
+        import fcntl
+        import pty
+        import termios
+
+        def acquire_controlling_tty() -> None:
+            try:
+                fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+            except OSError:
+                pass
+
+        shell = shutil.which("bash") or "/bin/sh"
+        master, slave = pty.openpty()
+        try:
+            env = {**os.environ, "MESH_OUT_DIR": str(self.out_dir)}
+            env.setdefault("TERM", "xterm")
+            proc = subprocess.Popen(
+                [shell, "-c", command],
+                stdin=slave,
+                stdout=slave,
+                stderr=slave,
+                env=env,
+                start_new_session=True,
+                preexec_fn=acquire_controlling_tty,
+            )
+        except OSError as exc:
+            os.close(master)
+            return f"error: cannot start {command!r}: {exc}", True
+        finally:
+            os.close(slave)
+        os.set_blocking(master, False)
+        try:
+            term = _Terminal(session, proc, master, asyncio.get_running_loop())
+        except BaseException:
+            _kill_group(proc)
+            proc.wait()
+            os.close(master)
+            raise
+        self._terminals[session] = term
+        async with term.lock:
+            if not term.closing:
+                await term.wait_output(timeout_s)
+            return self._render_terminal(term, term.take(), tag), False
+
     async def execute(self, tool_name: str, args: dict[str, Any], tag: str) -> tuple[str, bool]:
         if "_parse_error" in args:
             return f"error: {args['_parse_error']}", True
@@ -397,6 +700,8 @@ class ToolExecutor:
                     self._parse_int(args.get("timeout_s"), 120, "timeout_s"),
                     tag,
                 )
-            return f"error: unknown tool {tool_name!r} (available: bash, read, edit, write)", True
+            if name == "terminal":
+                return await self.exec_terminal(args, tag)
+            return f"error: unknown tool {tool_name!r} (available: bash, read, edit, write, terminal)", True
         except Exception as exc:
             return f"error: {exc}", True

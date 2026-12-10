@@ -22,8 +22,15 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 async def amain(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
     cfg = json.loads(Path(args.config).read_text(encoding="utf-8"))
+    raw_turns = cfg.get("maxTurns")
+    raw_turns = 0 if raw_turns is None else raw_turns
+    if isinstance(raw_turns, bool) or not isinstance(raw_turns, int) or raw_turns < 0:
+        parser.error(f"maxTurns must be a non-negative integer (0 means unlimited), got {raw_turns!r}")
+    max_turns = raw_turns or None
+    llm = ProxyLLM(cfg, tools=MESH_TOOL_DEFS)
     prompt = "" if sys.stdin.isatty() else sys.stdin.read()
     output_cap = int(cfg.get("outputCap") or 16384)
     default_compact = 50_000 if str(cfg.get("provider") or "") == "tinker" else 180_000
@@ -40,14 +47,17 @@ async def amain(argv: list[str] | None = None) -> int:
 
     write_ndjson({"type": "start"})
     agent = MeshAgent(
-        llm=ProxyLLM(cfg, tools=MESH_TOOL_DEFS),
+        llm=llm,
         output_cap=output_cap,
         compact_threshold_tok=compact_threshold_tok,
         session_dir=session_dir,
     )
-    await agent.run(prompt, stop_event)
-    write_ndjson({"type": "end", "is_error": stop_event.is_set()})
-    return 0
+    ok = False
+    try:
+        ok = await agent.run(prompt, stop_event, max_turns=max_turns)
+    finally:
+        write_ndjson({"type": "end", "is_error": not ok})
+    return 0 if ok else 1
 
 
 def main() -> int:
