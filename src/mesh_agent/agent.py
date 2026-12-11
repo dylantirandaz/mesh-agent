@@ -26,6 +26,12 @@ _O_SERIES_RE = re.compile(r"(?:^|[/:-])o[134](?:$|[-._])")
 SUBAGENT_MAX_CONCURRENCY = 6
 SUBAGENT_DEFAULT_MAX_TURNS = 20
 SUBAGENT_MAX_TURNS_CAP = 35
+PRE_EXIT_MIN_TURNS = 5
+PRE_EXIT_TASK_MAX_CHARS = 12_000
+PRE_EXIT_REPLY_MAX_CHARS = 6_000
+PRE_EXIT_MODIFIED_FILES_CAP = 50
+PRE_EXIT_VERDICT_TOKEN = "VERIFIED_NO_GAPS"
+_NEGATED_VERDICT_RE = re.compile(r"\bnot\s+verified_no_gaps\b", re.IGNORECASE)
 
 
 def default_compact_threshold(provider: str, model: str) -> int:
@@ -88,6 +94,29 @@ def _clip(text: Any, limit: int) -> str:
     return s if len(s) <= limit else f"{s[: limit // 2]} ... {s[-(limit // 2):]}"
 
 
+def _clip_block(text: Any, limit: int) -> str:
+    s = str(text or "")
+    if len(s) <= limit:
+        return s
+    half = limit // 2
+    return f"{s[:half]}\n... [clipped {len(s) - limit} chars] ...\n{s[-half:]}"
+
+
+def _is_verified_no_gaps(text: str) -> bool:
+    """Return True only when the skeptic explicitly emits VERIFIED_NO_GAPS without negation."""
+    if not text or _NEGATED_VERDICT_RE.search(text):
+        return False
+    for raw_line in text.splitlines():
+        cleaned = raw_line.strip().strip("*`_#- ").rstrip(".!").strip()
+        if cleaned == PRE_EXIT_VERDICT_TOKEN:
+            return True
+        if cleaned.upper().startswith("VERDICT:"):
+            rhs = cleaned.split(":", 1)[1].strip().strip("*`_ ").rstrip(".!").strip()
+            if rhs == PRE_EXIT_VERDICT_TOKEN:
+                return True
+    return False
+
+
 def safe_cut(history: list[dict[str, Any]], keep_recent: int = KEEP_RECENT) -> int | None:
     """Index where the verbatim suffix starts, or None when there is nothing to compact.
 
@@ -122,12 +151,14 @@ class MeshAgent:
         depth: int = 0,
         subagent_id: str | None = None,
         allowed_tools: set[str] | frozenset[str] | None = None,
+        pre_exit_review: bool = True,
     ) -> None:
         self.llm = llm
         self.emit = emit
         self.compact_threshold_tok = compact_threshold_tok
         self.depth = depth
         self.subagent_id = subagent_id
+        self.pre_exit_review = bool(pre_exit_review) and depth == 0
 
         self.session_dir = session_dir or Path(tempfile.mkdtemp(prefix="mesh-session-"))
         self.session_dir.mkdir(parents=True, exist_ok=True)
@@ -454,6 +485,7 @@ class MeshAgent:
                 depth=self.depth + 1,
                 subagent_id=sub_id,
                 allowed_tools=SUBAGENT_ALLOWED_TOOLS,
+                pre_exit_review=False,
             )
             try:
                 ok = await sub.run(raw_prompt, stop_event, max_turns=mt)
@@ -469,6 +501,119 @@ class MeshAgent:
             reason = sub._last_error or "stopped without a final reply"
             partial = f"\n\nLast partial output:\n{sub._last_text}" if sub._last_text else ""
             return self.tools.spill_if_needed(f"[subagent {sub_id} failed: {reason}]{partial}", f"sub_{sub_id}_result"), True
+
+    async def _run_pre_exit_skeptic(
+        self,
+        task_prompt: str,
+        *,
+        candidate_reply: str,
+        modified_files: list[str],
+        stop_event: asyncio.Event,
+    ) -> str | None:
+        """Run one fresh-context read-only audit before accepting the parent's final reply."""
+        files_summary = (
+            "\n".join(f"- {p}" for p in modified_files[:PRE_EXIT_MODIFIED_FILES_CAP])
+            if modified_files
+            else "(none recorded via edit/write)"
+        )
+        if len(modified_files) > PRE_EXIT_MODIFIED_FILES_CAP:
+            files_summary += f"\n- ... ({len(modified_files) - PRE_EXIT_MODIFIED_FILES_CAP} more)"
+        skeptic_prompt = (
+            "You are an independent fresh-context pre-exit reviewer. Do NOT trust the candidate final "
+            "reply at face value. Directly inspect actual source implementations, handlers, extensions, "
+            "configurations, and live behavior of in-scope components—especially untouched or lightly "
+            "inspected code paths and edge cases—and verify that changes hold without breaking legitimate "
+            "functionality.\n\n"
+            f"Reply with `{PRE_EXIT_VERDICT_TOKEN}` on its own line ONLY if direct inspection confirms no "
+            "material issues remain. Otherwise, report each concrete remaining gap with exact file paths, "
+            "line numbers, endpoints, and observed evidence.\n\n"
+            f"## Original user task\n{_clip_block(task_prompt, PRE_EXIT_TASK_MAX_CHARS)}\n\n"
+            f"## Files modified by edit/write\n{files_summary}\n\n"
+            f"## Candidate final reply\n{_clip_block(candidate_reply or '(empty)', PRE_EXIT_REPLY_MAX_CHARS)}"
+        )
+
+        sub_llm = self.llm.fork_subagent(SUBAGENT_TOOL_DEFS) if hasattr(self.llm, "fork_subagent") else self.llm
+        sub = MeshAgent(
+            llm=sub_llm,
+            emit=self.emit,
+            output_cap=self.output_cap,
+            compact_threshold_tok=self.compact_threshold_tok,
+            session_dir=self.session_dir,
+            session_file=self.session_file,
+            depth=self.depth + 1,
+            subagent_id="pre_exit_skeptic",
+            allowed_tools=SUBAGENT_ALLOWED_TOOLS,
+            pre_exit_review=False,
+        )
+        skeptic_task = asyncio.create_task(sub.run(skeptic_prompt, stop_event, max_turns=SUBAGENT_DEFAULT_MAX_TURNS))
+        stop_task = asyncio.create_task(stop_event.wait())
+        cancelled_early = False
+        try:
+            await asyncio.wait({skeptic_task, stop_task}, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            stop_task.cancel()
+            if not skeptic_task.done():
+                cancelled_early = True
+                skeptic_task.cancel()
+                cleanup = asyncio.gather(skeptic_task, return_exceptions=True)
+                while not cleanup.done():
+                    try:
+                        await asyncio.shield(cleanup)
+                    except asyncio.CancelledError:
+                        pass
+        if cancelled_early or stop_event.is_set():
+            return None
+        try:
+            ok = skeptic_task.result()
+        except Exception as exc:
+            self._record_session(
+                {
+                    "type": "pre_exit_review",
+                    "turn": self.turn,
+                    "verdict": "error",
+                    "subagent_id": "pre_exit_skeptic",
+                    "error": str(exc),
+                }
+            )
+            return None
+        findings = (sub._last_text or "").strip()
+        if not ok or not findings:
+            self._record_session(
+                {
+                    "type": "pre_exit_review",
+                    "turn": self.turn,
+                    "verdict": "error",
+                    "subagent_id": "pre_exit_skeptic",
+                    "error": sub._last_error or "empty response",
+                }
+            )
+            return None
+        if _is_verified_no_gaps(findings):
+            self._record_session(
+                {
+                    "type": "pre_exit_review",
+                    "turn": self.turn,
+                    "verdict": "verified",
+                    "subagent_id": "pre_exit_skeptic",
+                }
+            )
+            return None
+        bounded = self.tools.spill_if_needed(findings, "sub_skeptic_result")
+        self._record_session(
+            {
+                "type": "pre_exit_review",
+                "turn": self.turn,
+                "verdict": "gaps",
+                "subagent_id": "pre_exit_skeptic",
+                "findings": bounded,
+            }
+        )
+        return (
+            "[Independent pre-exit review found potential remaining gaps]\n\n"
+            f"{bounded}\n\n"
+            "Address every verified material gap above using tools, re-verify that all fixes hold and "
+            "legitimate functionality remains intact, and then provide your final reply."
+        )
 
     # ----- main loop ----------------------------------------------------------------------------
 
@@ -492,6 +637,8 @@ class MeshAgent:
         self._record_session({"type": "user", "text": prompt})
         cutoffs = 0
         turns = 0
+        skeptic_ran = False
+        modified_files: dict[str, None] = {}
 
         while max_turns is None or turns < max_turns:
             turns += 1
@@ -550,9 +697,33 @@ class MeshAgent:
             history.append(asst_msg)
 
             if not tcs:
+                if (
+                    self.depth == 0
+                    and self.pre_exit_review
+                    and not skeptic_ran
+                    and self.turn >= PRE_EXIT_MIN_TURNS
+                    and not stop_event.is_set()
+                    and (max_turns is None or turns < max_turns)
+                ):
+                    skeptic_ran = True
+                    followup = await self._run_pre_exit_skeptic(
+                        prompt,
+                        candidate_reply=asst_msg["text"],
+                        modified_files=list(modified_files),
+                        stop_event=stop_event,
+                    )
+                    if stop_event.is_set():
+                        return False
+                    if followup is not None:
+                        history.append({"role": "user", "text": followup})
+                        continue
                 return not stop_event.is_set()
 
-            tag_prefix = f"sub_{self.subagent_id}_" if self.subagent_id else ""
+            tag_prefix = (
+                "sub_skeptic_"
+                if self.subagent_id == "pre_exit_skeptic"
+                else (f"sub_{self.subagent_id}_" if self.subagent_id else "")
+            )
 
             async def run_one(idx: int, tc: dict[str, Any]) -> dict[str, Any]:
                 tname = (tc.get("name") or "").strip()
@@ -574,6 +745,11 @@ class MeshAgent:
                         out_txt, is_err = await self.tools.execute(tname, args, f"{tag_prefix}t{self.turn}_{idx}")
                 except asyncio.CancelledError:
                     cancelled, out_txt, is_err = True, "[cancelled: agent stopped]", True
+                if self.depth == 0 and not is_err and tname.lower() in ("edit", "write"):
+                    raw_path = str(args.get("path") or "").strip()
+                    if raw_path:
+                        host = ToolExecutor._normalize_host(args.get("host"))
+                        modified_files[f"{host}:{raw_path}" if host else raw_path] = None
                 res_event = {
                     "type": "tool_result",
                     "tool_call_id": tc["id"],

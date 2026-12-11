@@ -30,6 +30,9 @@ async def amain(argv: list[str] | None = None) -> int:
     if isinstance(raw_turns, bool) or not isinstance(raw_turns, int) or raw_turns < 0:
         parser.error(f"maxTurns must be a non-negative integer (0 means unlimited), got {raw_turns!r}")
     max_turns = raw_turns or None
+    raw_review = cfg.get("preExitReview", True)
+    if not isinstance(raw_review, bool):
+        parser.error(f"preExitReview must be a boolean, got {raw_review!r}")
     llm = ProxyLLM(cfg, tools=MESH_TOOL_DEFS)
     prompt = "" if sys.stdin.isatty() else sys.stdin.read()
     output_cap = int(cfg.get("outputCap") or 16384)
@@ -56,6 +59,7 @@ async def amain(argv: list[str] | None = None) -> int:
         output_cap=output_cap,
         compact_threshold_tok=compact_threshold_tok,
         session_dir=session_dir,
+        pre_exit_review=raw_review,
     )
     ok = False
     try:
