@@ -121,7 +121,32 @@ MESH_TOOL_DEFS: list[dict[str, Any]] = [
             "required": ["action", "session"],
         },
     },
+    {
+        "name": "subagent",
+        "description": (
+            "Launch a fresh-context, read-only investigator subagent with access only to bash and read "
+            "(parallel calls are supported). Use it to inspect separate services, hosts, or codebases "
+            "in parallel, or to independently audit your work before finishing."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "prompt": {
+                    "type": "string",
+                    "description": "Self-contained investigation or verification task for the subagent.",
+                },
+                "max_turns": {
+                    "type": "integer",
+                    "description": "Maximum turns for the subagent (default 10, max 15).",
+                },
+            },
+            "required": ["prompt"],
+        },
+    },
 ]
+
+SUBAGENT_ALLOWED_TOOLS: frozenset[str] = frozenset({"bash", "read"})
+SUBAGENT_TOOL_DEFS: list[dict[str, Any]] = [t for t in MESH_TOOL_DEFS if t["name"] in SUBAGENT_ALLOWED_TOOLS]
 
 
 def _kill_group(proc: asyncio.subprocess.Process) -> None:
@@ -317,10 +342,17 @@ class _Terminal:
 
 
 class ToolExecutor:
-    def __init__(self, *, out_dir: Path, output_cap: int = 16384) -> None:
+    def __init__(
+        self,
+        *,
+        out_dir: Path,
+        output_cap: int = 16384,
+        allowed_tools: set[str] | frozenset[str] | None = None,
+    ) -> None:
         self.out_dir = out_dir
         self.out_dir.mkdir(parents=True, exist_ok=True)
         self.output_cap = max(4096, int(output_cap))
+        self.allowed_tools = frozenset(allowed_tools) if allowed_tools is not None else None
         self._terminals: dict[str, _Terminal] = {}
         self._starting_terminals: set[str] = set()
         self._file_locks: dict[tuple[str, str], asyncio.Lock] = {}
@@ -790,6 +822,9 @@ class ToolExecutor:
         if "_parse_error" in args:
             return f"error: {args['_parse_error']}", True
         name = (tool_name or "").strip().lower()
+        if self.allowed_tools is not None and name not in self.allowed_tools:
+            allowed = ", ".join(sorted(self.allowed_tools))
+            return f"error: tool {tool_name!r} is not allowed in this read-only subagent (available: {allowed})", True
         try:
             if name == "read":
                 return await asyncio.to_thread(

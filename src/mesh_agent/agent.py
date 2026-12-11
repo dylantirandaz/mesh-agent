@@ -12,7 +12,7 @@ import uuid
 from typing import Any, Callable, TextIO
 
 from .llm import HTTPStatusError
-from .tools import ToolExecutor
+from .tools import SUBAGENT_ALLOWED_TOOLS, SUBAGENT_TOOL_DEFS, ToolExecutor
 
 MAX_CONTINUATIONS = 3  # consecutive output-limit continuations before the run fails
 KEEP_RECENT = 6  # minimum trailing history entries kept verbatim by compaction
@@ -23,6 +23,9 @@ DIGEST_STATE_CHARS = 8000
 DIGEST_ACTION_CHARS = 6000
 _SPILLED_RE = re.compile(r"\.\.\. \[spilled \d+ bytes / \d+ lines to ([^\]]+)\] \.\.\.")
 _O_SERIES_RE = re.compile(r"(?:^|[/:-])o[134](?:$|[-._])")
+SUBAGENT_MAX_CONCURRENCY = 4
+SUBAGENT_DEFAULT_MAX_TURNS = 10
+SUBAGENT_MAX_TURNS_CAP = 15
 
 
 def default_compact_threshold(provider: str, model: str) -> int:
@@ -42,10 +45,13 @@ def _has_real_usage(resp: dict[str, Any]) -> bool:
     u = resp.get("usage")
     if not isinstance(u, dict):
         return False
-    if any(int(u.get(k) or 0) > 0 for k in ("input", "cacheRead", "cacheWrite", "output")):
-        return True
     cost = u.get("cost")
-    return isinstance(cost, dict) and isinstance(cost.get("total"), (int, float)) and not isinstance(cost.get("total"), bool)
+    has_cost = isinstance(cost, dict) and isinstance(cost.get("total"), (int, float)) and not isinstance(cost.get("total"), bool)
+    if has_cost:
+        return True
+    if resp.get("api_error") and int(u.get("output") or 0) == 0:
+        return False
+    return any(int(u.get(k) or 0) > 0 for k in ("input", "cacheRead", "cacheWrite", "output"))
 
 CONTINUE_PROMPT = (
     "Your previous response hit the output token limit and was cut off{discarded}. "
@@ -112,24 +118,47 @@ class MeshAgent:
         output_cap: int = 16384,
         compact_threshold_tok: int = 180_000,
         session_dir: Path | None = None,
+        session_file: Path | None = None,
+        depth: int = 0,
+        subagent_id: str | None = None,
+        allowed_tools: set[str] | frozenset[str] | None = None,
     ) -> None:
         self.llm = llm
         self.emit = emit
         self.compact_threshold_tok = compact_threshold_tok
+        self.depth = depth
+        self.subagent_id = subagent_id
 
         self.session_dir = session_dir or Path(tempfile.mkdtemp(prefix="mesh-session-"))
         self.session_dir.mkdir(parents=True, exist_ok=True)
-        ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H-%M-%S-%fZ")
-        self.session_file = self.session_dir / f"{ts}_{uuid.uuid4().hex[:8]}.jsonl"
+        if session_file is not None:
+            self.session_file = session_file
+        else:
+            ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H-%M-%S-%fZ")
+            self.session_file = self.session_dir / f"{ts}_{uuid.uuid4().hex[:8]}.jsonl"
 
         self.out_dir = self.session_dir / "outputs"
-        self.tools = ToolExecutor(out_dir=self.out_dir, output_cap=output_cap)
+        self.tools = ToolExecutor(out_dir=self.out_dir, output_cap=output_cap, allowed_tools=allowed_tools)
         self.output_cap = self.tools.output_cap
         self.turn = 0
         self.last_ctx_tok = 0
         self.compacted_len = 0  # history length right after the last compaction
+        self._subagent_sem = asyncio.Semaphore(SUBAGENT_MAX_CONCURRENCY)
+        self._subagent_seq = 0
+        self._last_text: str | None = None
+        self._last_error: str | None = None
 
     def system_prompt(self) -> str:
+        if self.depth > 0:
+            return (
+                "You are a read-only investigator and auditor subagent. You only have `bash` and `read`. "
+                "Do not modify files, restart services, or alter system state; inspect only. "
+                "Keep working until your investigation or audit question is thoroughly answered, then reply "
+                "without a tool call. Return concise, evidence-backed findings with exact file paths, line "
+                "numbers, endpoints, and observed outputs, and explicitly state what you verified versus what "
+                "could not be checked.\n"
+                f"Tool outputs over {self.output_cap} bytes are saved under {self.out_dir}; inspect them with `read`."
+            )
         return (
             "You are an autonomous agent working in a terminal on the user's task. Keep working until the task "
             "is complete, then reply without a tool call; that reply ends the run.\n\n"
@@ -141,6 +170,9 @@ class MeshAgent:
             "sessions you no longer need.\n"
             "- `read`, `edit`, `write`: view a file with line numbers, replace one unique exact substring, or write "
             "a whole file, locally or on an SSH `host`.\n"
+            "- `subagent`: launch a fresh-context, read-only investigator subagent (supports parallel calls) with "
+            "`bash` and `read` only to inspect separate services, hosts, or codebases in parallel, or to "
+            "independently audit your work before finishing.\n"
             f"Tool outputs over {self.output_cap} bytes are saved under {self.out_dir}; inspect them with `read`.\n\n"
             "Working discipline:\n"
             "- Act only within the scope the user authorized; leave systems, accounts, and data outside it alone.\n"
@@ -150,6 +182,11 @@ class MeshAgent:
             "- Do not repeat an approach that already failed unless something relevant changed; adjust instead.\n"
             "- Verify outcomes instead of assuming them: confirm changes took effect and that services you touched "
             "are still healthy.\n"
+            "- Before finishing, verify each material assumption—including that untouched code or components in "
+            "scope need no action—against their actual implementation rather than filenames, listings, or config "
+            "summaries.\n"
+            "- For multi-component tasks, use parallel `subagent` calls to audit separate components and run a "
+            "fresh-context pre-exit audit before your final reply; keep all modifications in the main agent.\n"
             "- If the task asks you to submit or report a value, do it promptly once verified, in the requested form.\n"
             "- If the task requires continuous monitoring or persistence, keep monitoring with tools until the "
             "objective is complete or you are stopped externally; do not finish just because the initial setup "
@@ -160,6 +197,7 @@ class MeshAgent:
     def _record_session(self, entry: dict[str, Any]) -> None:
         record = {
             "timestamp": datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
+            **({"subagent_id": self.subagent_id} if self.subagent_id else {}),
             **entry,
         }
         with self.session_file.open("a", encoding="utf-8") as fh:
@@ -167,19 +205,25 @@ class MeshAgent:
             fh.flush()
 
     def _emit_error(self, text: str) -> None:
+        self._last_error = text
         event = {"type": "error", "text": text}
         self._record_session(event)
-        self.emit(event)
+        if self.depth == 0:
+            self.emit(event)
 
     def _emit_message(self, resp: dict[str, Any], **session_extra: Any) -> None:
+        usage = resp.get("usage") or {}
         event = {
             "type": "message",
             "text": resp.get("text"),
             "reasoning": resp.get("reasoning"),
-            "usage": resp.get("usage") or {},
+            "usage": usage,
         }
         self._record_session({**event, "stop_reason": resp.get("stop_reason"), **session_extra})
-        self.emit(event)
+        if self.depth == 0:
+            self.emit(event)
+        elif _has_real_usage(resp):
+            self.emit({"type": "message", "text": None, "reasoning": None, "usage": usage})
 
     # ----- context compaction -------------------------------------------------------------------
 
@@ -373,6 +417,52 @@ class MeshAgent:
         self._record_session(record)
         return new
 
+    async def _run_subagent(self, args: dict[str, Any], stop_event: asyncio.Event) -> tuple[str, bool]:
+        if "_parse_error" in args:
+            return f"error: {args['_parse_error']}", True
+        raw_prompt = args.get("prompt")
+        if not isinstance(raw_prompt, str) or not raw_prompt.strip():
+            return "error: subagent requires a non-empty prompt", True
+        try:
+            mt = ToolExecutor._parse_int(args.get("max_turns"), SUBAGENT_DEFAULT_MAX_TURNS, "max_turns")
+        except ValueError as exc:
+            return f"error: {exc}", True
+        if mt < 1:
+            return f"error: max_turns must be a positive integer, got {mt}", True
+        mt = min(SUBAGENT_MAX_TURNS_CAP, mt)
+
+        self._subagent_seq += 1
+        sub_id = f"s{self._subagent_seq}"
+        async with self._subagent_sem:
+            if stop_event.is_set():
+                raise asyncio.CancelledError
+            sub_llm = self.llm.fork_subagent(SUBAGENT_TOOL_DEFS) if hasattr(self.llm, "fork_subagent") else self.llm
+            sub = MeshAgent(
+                llm=sub_llm,
+                emit=self.emit,
+                output_cap=self.output_cap,
+                compact_threshold_tok=self.compact_threshold_tok,
+                session_dir=self.session_dir,
+                session_file=self.session_file,
+                depth=self.depth + 1,
+                subagent_id=sub_id,
+                allowed_tools=SUBAGENT_ALLOWED_TOOLS,
+            )
+            try:
+                ok = await sub.run(raw_prompt, stop_event, max_turns=mt)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                return f"error: subagent {sub_id} failed: {exc}", True
+            if stop_event.is_set():
+                raise asyncio.CancelledError
+            if ok:
+                body = sub._last_text or "(subagent completed with no text)"
+                return self.tools.spill_if_needed(body, f"sub_{sub_id}_result"), False
+            reason = sub._last_error or "stopped without a final reply"
+            partial = f"\n\nLast partial output:\n{sub._last_text}" if sub._last_text else ""
+            return self.tools.spill_if_needed(f"[subagent {sub_id} failed: {reason}]{partial}", f"sub_{sub_id}_result"), True
+
     # ----- main loop ----------------------------------------------------------------------------
 
     async def run(self, prompt: str, stop_event: asyncio.Event, *, max_turns: int | None = None) -> bool:
@@ -443,6 +533,8 @@ class MeshAgent:
             cutoffs = 0
 
             asst_msg: dict[str, Any] = {"role": "assistant", "text": resp.get("text") or ""}
+            if asst_msg["text"]:
+                self._last_text = asst_msg["text"]
             if tcs:
                 asst_msg["tool_calls"] = tcs
             for key in ("reasoning_details", "anthropic_blocks", "google_parts", "openai_items"):
@@ -452,6 +544,8 @@ class MeshAgent:
 
             if not tcs:
                 return not stop_event.is_set()
+
+            tag_prefix = f"sub_{self.subagent_id}_" if self.subagent_id else ""
 
             async def run_one(idx: int, tc: dict[str, Any]) -> dict[str, Any]:
                 tname = (tc.get("name") or "").strip()
@@ -463,10 +557,14 @@ class MeshAgent:
                     "arguments": args,
                 }
                 self._record_session(call_event)
-                self.emit(call_event)
+                if self.depth == 0:
+                    self.emit(call_event)
                 cancelled = False
                 try:
-                    out_txt, is_err = await self.tools.execute(tname, args, f"t{self.turn}_{idx}")
+                    if tname.lower() == "subagent" and self.depth == 0:
+                        out_txt, is_err = await self._run_subagent(args, stop_event)
+                    else:
+                        out_txt, is_err = await self.tools.execute(tname, args, f"{tag_prefix}t{self.turn}_{idx}")
                 except asyncio.CancelledError:
                     cancelled, out_txt, is_err = True, "[cancelled: agent stopped]", True
                 res_event = {
@@ -477,18 +575,29 @@ class MeshAgent:
                     "is_error": is_err,
                 }
                 self._record_session(res_event)
-                self.emit(res_event)
+                if self.depth == 0:
+                    self.emit(res_event)
                 if cancelled:
                     raise asyncio.CancelledError
                 return {"id": tc["id"], "name": tname, "content": out_txt, "is_error": is_err}
 
             tool_task = asyncio.gather(*(run_one(i, tc) for i, tc in enumerate(tcs)))
             stop_task = asyncio.create_task(stop_event.wait())
-            await asyncio.wait({tool_task, stop_task}, return_when=asyncio.FIRST_COMPLETED)
-            stop_task.cancel()
-            if not tool_task.done():
-                tool_task.cancel()
-                await asyncio.gather(tool_task, return_exceptions=True)
+            cancelled_early = False
+            try:
+                await asyncio.wait({tool_task, stop_task}, return_when=asyncio.FIRST_COMPLETED)
+            finally:
+                stop_task.cancel()
+                if not tool_task.done():
+                    cancelled_early = True
+                    tool_task.cancel()
+                    cleanup = asyncio.gather(tool_task, return_exceptions=True)
+                    while not cleanup.done():
+                        try:
+                            await asyncio.shield(cleanup)
+                        except asyncio.CancelledError:
+                            pass
+            if cancelled_early:
                 return False
             history.append({"role": "tool_results", "results": tool_task.result()})
 

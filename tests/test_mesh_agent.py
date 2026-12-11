@@ -1712,3 +1712,310 @@ def test_trim_tool_outputs_tracks_flag_not_literal_marker_text(tmp_path):
     trimmed2, entries2 = agent._trim_tool_outputs(trimmed)
     assert entries2 == []
     assert trimmed2 == trimmed
+
+
+# ----- Exp 3 (budgeted-subagent) tests ------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "parent_effort,expected_effort",
+    [
+        ("high", "medium"),
+        ("xhigh", "medium"),
+        ("max", "medium"),
+        ("medium", "medium"),
+        ("low", "low"),
+        ("minimal", "minimal"),
+        ("off", "off"),
+        (None, None),
+    ],
+)
+def test_fork_subagent_steps_down_high_efforts_and_isolates_state(parent_effort, expected_effort):
+    from mesh_agent.tools import SUBAGENT_TOOL_DEFS
+
+    cfg = {"provider": "openai", "model": "gpt-6.2-astra", "baseUrl": "http://x/v1", "apiKey": "k"}
+    if parent_effort is not None:
+        cfg["effort"] = parent_effort
+    parent = ProxyLLM(cfg, tools=MESH_TOOL_DEFS)
+    child = parent.fork_subagent(SUBAGENT_TOOL_DEFS)
+
+    assert child is not parent
+    assert child.session_id != parent.session_id
+    assert child.effort == expected_effort
+    assert parent.effort == parent_effort
+    assert [t["name"] for t in child.tools] == ["bash", "read"]
+    assert "subagent" in [t["name"] for t in parent.tools]
+
+
+async def test_subagent_read_only_tool_restriction_spill_tag_and_usage_accounting(tmp_path):
+    note = tmp_path / "app.py"
+    note.write_text("SECRET_LINE = 42\n" * 600, encoding="utf-8")  # >4KB to force spill when output_cap=4096
+
+    class RoutingLLM:
+        def __init__(self):
+            self.parent_calls = 0
+            self.sub_calls = 0
+            self.forked_tools = []
+
+        def fork_subagent(self, tools):
+            self.forked_tools.append([t["name"] for t in tools])
+
+            class SubLLM:
+                def __init__(self, outer):
+                    self.outer = outer
+
+                async def complete(self, history):
+                    self.outer.sub_calls += 1
+                    if self.outer.sub_calls == 1:
+                        return {
+                            "text": None,
+                            "reasoning": None,
+                            "tool_calls": [
+                                {"id": "sc1", "name": "read", "arguments": {"path": str(note), "limit": 500}},
+                                {"id": "sc2", "name": "write", "arguments": {"path": str(tmp_path / "nope.txt"), "content": "x"}},
+                                {"id": "sc3", "name": "subagent", "arguments": {"prompt": "recurse"}},
+                            ],
+                            "usage": {"input": 50, "cacheRead": 0, "output": 10, "cost": {"total": 0.001}},
+                            "stop_reason": "tool_use",
+                            "truncated": False,
+                        }
+                    # Verify write and nested subagent were rejected cleanly inside depth-1 subagent.
+                    res_map = {r["id"]: r for r in history[-1]["results"]}
+                    assert res_map["sc1"]["is_error"] is False
+                    assert res_map["sc2"]["is_error"] is True and "not allowed" in res_map["sc2"]["content"]
+                    assert res_map["sc3"]["is_error"] is True and "not allowed" in res_map["sc3"]["content"]
+                    return {
+                        "text": "Audit found SECRET_LINE = 42 in app.py",
+                        "reasoning": "checked",
+                        "tool_calls": [],
+                        "usage": {"input": 80, "cacheRead": 20, "output": 15, "cost": {"total": 0.002}},
+                        "stop_reason": "end_turn",
+                        "truncated": False,
+                    }
+
+            return SubLLM(self)
+
+        async def complete(self, history):
+            self.parent_calls += 1
+            if self.parent_calls == 1:
+                return {
+                    "text": None,
+                    "reasoning": None,
+                    "tool_calls": [{"id": "p1", "name": "subagent", "arguments": {"prompt": "Inspect app.py"}}],
+                    "usage": {"input": 100, "cacheRead": 0, "output": 12, "cost": {"total": 0.003}},
+                    "stop_reason": "tool_use",
+                    "truncated": False,
+                }
+            assert "SECRET_LINE = 42" in history[-1]["results"][0]["content"]
+            return {
+                "text": "parent finished",
+                "reasoning": None,
+                "tool_calls": [],
+                "usage": {"input": 150, "cacheRead": 50, "output": 10, "cost": {"total": 0.004}},
+                "stop_reason": "end_turn",
+                "truncated": False,
+            }
+
+    events = []
+    llm = RoutingLLM()
+    agent = MeshAgent(llm=llm, emit=events.append, output_cap=4096, session_dir=tmp_path / "sessions")
+    assert await agent.run("audit repo", asyncio.Event()) is True
+    assert not (tmp_path / "nope.txt").exists()
+    assert llm.forked_tools == [["bash", "read"]]
+
+    # Spill file used subagent-prefixed tag (no collision with parent t1_0.log).
+    assert (agent.out_dir / "sub_s1_t1_0.log").is_file()
+
+    # Stdout received usage-only message events from subagent (zero subagent tool_call/tool_result/error on stdout).
+    assert [e["type"] for e in events] == ["message", "tool_call", "message", "message", "tool_result", "message"]
+    sub_msgs = events[2:4]
+    assert all(m["text"] is None and m["reasoning"] is None for m in sub_msgs)
+    total_cost = sum(m["usage"]["cost"]["total"] for m in events if m["type"] == "message")
+    assert abs(total_cost - 0.010) < 1e-9
+
+    # Session file captured internal subagent tool calls tagged with subagent_id.
+    records = [json.loads(line) for line in agent.session_file.read_text(encoding="utf-8").splitlines()]
+    sub_records = [r for r in records if r.get("subagent_id") == "s1"]
+    assert any(r["type"] == "tool_call" and r["tool_name"] == "read" for r in sub_records)
+    assert any(r["type"] == "message" and r["text"] == "Audit found SECRET_LINE = 42 in app.py" for r in sub_records)
+
+
+async def test_subagent_errors_never_emit_stdout_error_or_poison_cost(tmp_path):
+    class FailingSubLLM:
+        def __init__(self):
+            self.parent_turn = 0
+            self.sub_idx = 0
+
+        def fork_subagent(self, tools):
+            self.sub_idx += 1
+            mode = self.sub_idx
+
+            class Sub:
+                async def complete(self, history):
+                    if mode == 1:
+                        # Empty-usage API error (must NOT emit stdout message or stdout error).
+                        return {
+                            "text": None,
+                            "reasoning": None,
+                            "tool_calls": [],
+                            "usage": {},
+                            "stop_reason": "error",
+                            "truncated": False,
+                            "api_error": "upstream 502",
+                        }
+                    # Exhaust max_turns=1 cleanly without emitting stdout error.
+                    return {
+                        "text": "partial progress",
+                        "reasoning": None,
+                        "tool_calls": [{"id": "x1", "name": "read", "arguments": {"path": "missing.txt"}}],
+                        "usage": {"input": 40, "cacheRead": 0, "output": 10, "cost": {"total": 0.001}},
+                        "stop_reason": "tool_use",
+                        "truncated": False,
+                    }
+
+            return Sub()
+
+        async def complete(self, history):
+            self.parent_turn += 1
+            if self.parent_turn == 1:
+                return {
+                    "text": None,
+                    "reasoning": None,
+                    "tool_calls": [
+                        {"id": "p1", "name": "subagent", "arguments": {"prompt": "fail api"}},
+                        {"id": "p2", "name": "subagent", "arguments": {"prompt": "hit turns", "max_turns": 1}},
+                        {"id": "p3", "name": "subagent", "arguments": {"prompt": ""}},
+                        {"id": "p4", "name": "subagent", "arguments": {"prompt": "bad turns", "max_turns": 0}},
+                    ],
+                    "usage": {"input": 100, "cacheRead": 0, "output": 10, "cost": {"total": 0.002}},
+                    "stop_reason": "tool_use",
+                    "truncated": False,
+                }
+            res = {r["id"]: r for r in history[-1]["results"]}
+            assert res["p1"]["is_error"] is True and "upstream 502" in res["p1"]["content"]
+            assert res["p2"]["is_error"] is True and "max_turns (1)" in res["p2"]["content"] and "partial progress" in res["p2"]["content"]
+            assert res["p3"]["is_error"] is True and "non-empty prompt" in res["p3"]["content"]
+            assert res["p4"]["is_error"] is True and "positive integer" in res["p4"]["content"]
+            return {
+                "text": "parent recovered",
+                "reasoning": None,
+                "tool_calls": [],
+                "usage": {"input": 120, "cacheRead": 0, "output": 10, "cost": {"total": 0.002}},
+                "stop_reason": "end_turn",
+                "truncated": False,
+            }
+
+    events = []
+    agent = MeshAgent(llm=FailingSubLLM(), emit=events.append, session_dir=tmp_path / "sessions")
+    assert await agent.run("task", asyncio.Event()) is True
+    # Zero "error" events on stdout, and every stdout "message" has valid cost.total (no cost_usd poisoning).
+    assert not any(e["type"] == "error" for e in events)
+    msg_events = [e for e in events if e["type"] == "message"]
+    assert len(msg_events) == 3  # 2 parent + 1 subagent with real cost; empty-usage API error was NOT emitted
+    assert all(isinstance(m["usage"].get("cost", {}).get("total"), float) for m in msg_events)
+
+
+async def test_subagent_concurrency_cap_max_turns_clamp_and_stop_cancellation(tmp_path, monkeypatch):
+    from mesh_agent.agent import SUBAGENT_MAX_CONCURRENCY, SUBAGENT_MAX_TURNS_CAP
+
+    active = 0
+    peak = 0
+    seen_turns = []
+
+    class ConcurrencyLLM:
+        def __init__(self):
+            self.parent_turn = 0
+
+        def fork_subagent(self, tools):
+            class Sub:
+                async def complete(self, history):
+                    nonlocal active, peak
+                    active += 1
+                    peak = max(peak, active)
+                    await asyncio.sleep(0.05)
+                    active -= 1
+                    return reply("ok")
+
+            return Sub()
+
+        async def complete(self, history):
+            self.parent_turn += 1
+            if self.parent_turn == 1:
+                return reply(
+                    None,
+                    [{"id": f"c{i}", "name": "subagent", "arguments": {"prompt": f"task {i}", "max_turns": 99}} for i in range(6)],
+                )
+            return reply("all done")
+
+    real_run = MeshAgent.run
+
+    async def spy_run(self, prompt, stop_event, *, max_turns=None):
+        if self.depth > 0:
+            seen_turns.append(max_turns)
+        return await real_run(self, prompt, stop_event, max_turns=max_turns)
+
+    monkeypatch.setattr(MeshAgent, "run", spy_run)
+    agent = MeshAgent(llm=ConcurrencyLLM(), emit=lambda _: None, session_dir=tmp_path / "s1")
+    assert await agent.run("parallel", asyncio.Event()) is True
+    assert peak == SUBAGENT_MAX_CONCURRENCY
+    assert seen_turns == [SUBAGENT_MAX_TURNS_CAP] * 6
+
+    # Verify parent stop_event cancels in-flight subagent bash process cleanly.
+    monkeypatch.setattr(MeshAgent, "run", real_run)
+    real_exec = asyncio.create_subprocess_exec
+    spawned = []
+
+    async def py_exec(prog, flag, code, **kwargs):
+        proc = await real_exec(sys.executable, "-u", "-c", code, **kwargs)
+        spawned.append(proc)
+        return proc
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", py_exec)
+
+    class HangingSubLLM:
+        def fork_subagent(self, tools):
+            class Sub:
+                async def complete(self, history):
+                    return reply(None, [{"id": "b1", "name": "bash", "arguments": {"command": "import time; time.sleep(30)", "timeout_s": 30}}])
+
+            return Sub()
+
+        async def complete(self, history):
+            return reply(None, [{"id": "s1", "name": "subagent", "arguments": {"prompt": "wait"}}])
+
+    stop = asyncio.Event()
+
+    async def trigger():
+        await asyncio.sleep(0.2)
+        stop.set()
+
+    stopper = asyncio.create_task(trigger())
+    agent2 = MeshAgent(llm=HangingSubLLM(), emit=lambda _: None, session_dir=tmp_path / "s2")
+    assert await asyncio.wait_for(agent2.run("go", stop), timeout=3.0) is False
+    await stopper
+    assert len(spawned) == 1
+    assert await asyncio.wait_for(spawned[0].wait(), timeout=2.0) != 0
+
+
+def test_system_prompt_exp3_parent_and_readonly_subagent(tmp_path):
+    parent_p = MeshAgent(llm=FakeLLM([]), emit=lambda _: None, session_dir=tmp_path / "s").system_prompt()
+    assert "`subagent`" in parent_p
+    assert "Before finishing, verify each material assumption" in parent_p
+    assert "keep all modifications in the main agent" in parent_p
+
+    child_p = MeshAgent(llm=FakeLLM([]), emit=lambda _: None, session_dir=tmp_path / "s", depth=1, subagent_id="s1").system_prompt()
+    assert "read-only investigator" in child_p
+    assert "`bash` and `read`" in child_p
+    assert "`edit`" not in child_p and "`write`" not in child_p and "`subagent`" not in child_p
+
+
+def test_parent_cancel_propagates_to_forked_subagent_llms():
+    from mesh_agent.tools import SUBAGENT_TOOL_DEFS
+
+    parent = ProxyLLM({"provider": "openai", "model": "gpt-6.2-astra", "baseUrl": "http://x/v1", "apiKey": "k", "effort": "high"}, tools=MESH_TOOL_DEFS)
+    child_before = parent.fork_subagent(SUBAGENT_TOOL_DEFS)
+    assert child_before._wait_retry(0.0) is False
+    parent.cancel()
+    assert child_before._wait_retry(10.0) is True
+    child_after = parent.fork_subagent(SUBAGENT_TOOL_DEFS)
+    assert child_after._wait_retry(10.0) is True

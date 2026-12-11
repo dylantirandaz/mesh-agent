@@ -32,6 +32,7 @@ _GOOGLE_THINKING_LEVELS = {
     "low": "LOW",
     "medium": "MEDIUM",
 }
+_SUBAGENT_STEPDOWN_EFFORTS = {"high", "xhigh", "max"}
 
 
 def _parse_retry_after(header: str | None, *, cap_s: float = _MAX_RETRY_AFTER_S) -> float | None:
@@ -196,6 +197,7 @@ class ProxyLLM:
         *,
         max_retries: int = 5,
         retry_base_sec: float = 1.0,
+        cancel_event: threading.Event | None = None,
     ) -> None:
         self.provider = str(cfg["provider"])
         self.model = str(cfg["model"])
@@ -220,10 +222,11 @@ class ProxyLLM:
         self.max_retries = max_retries
         self.retry_base_sec = retry_base_sec
         self.session_id = uuid.uuid4().hex
-        self._cancel = threading.Event()
+        self._cfg = dict(cfg)
+        self._cancel = cancel_event if cancel_event is not None else threading.Event()
 
     def cancel(self) -> None:
-        """Interrupt any in-flight retry backoff sleep."""
+        """Interrupt any in-flight retry backoff sleep on this LLM and its forked subagents."""
         self._cancel.set()
 
     def _wait_retry(self, delay: float) -> bool:
@@ -232,6 +235,19 @@ class ProxyLLM:
         if delay <= 0:
             return False
         return self._cancel.wait(delay)
+
+    def fork_subagent(self, tools: list[dict[str, Any]]) -> ProxyLLM:
+        """Create an isolated ProxyLLM for a depth-1 subagent sharing cancel propagation."""
+        cfg = dict(self._cfg)
+        if self.effort in _SUBAGENT_STEPDOWN_EFFORTS:
+            cfg["effort"] = "medium"
+        return ProxyLLM(
+            cfg,
+            tools=tools,
+            max_retries=self.max_retries,
+            retry_base_sec=self.retry_base_sec,
+            cancel_event=self._cancel,
+        )
 
     def _post(self, url: str, headers: dict[str, str], payload: dict[str, Any]) -> dict[str, Any]:
         data = json.dumps(payload).encode("utf-8")
