@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 import hashlib
 import json
 from pathlib import Path
+import re
 import sys
 import tempfile
 import uuid
@@ -17,8 +18,35 @@ MAX_CONTINUATIONS = 3  # consecutive output-limit continuations before the run f
 KEEP_RECENT = 6  # minimum trailing history entries kept verbatim by compaction
 MIN_NEW_ENTRIES = 8  # entries that must accrue after a compaction before another proactive one
 TRIM_OVER = 1200  # tool results longer than this are trimmed by the deterministic fallback
+MASK_MIN_SAVED_CHARS = 24_000  # minimum stale tool-output reduction before batch masking runs
 DIGEST_STATE_CHARS = 8000
 DIGEST_ACTION_CHARS = 6000
+_SPILLED_RE = re.compile(r"\.\.\. \[spilled \d+ bytes / \d+ lines to ([^\]]+)\] \.\.\.")
+_COMPACTED_RE = re.compile(r"\.\.\. \[compacted \d+ chars; full text in [^\]]+\] \.\.\.")
+_O_SERIES_RE = re.compile(r"(?:^|[/:-])o[134](?:$|[-._])")
+
+
+def default_compact_threshold(provider: str, model: str) -> int:
+    """Return a model-aware proactive compaction threshold in tokens."""
+    prov = (provider or "").strip().lower()
+    mod = (model or "").strip().lower()
+    if prov == "tinker":
+        return 50_000
+    if any(k in mod for k in ("deepseek", "mistral", "llama-3", "ergo")):
+        return 100_000
+    if prov == "anthropic" or any(k in mod for k in ("claude", "glm-", "qwen")) or _O_SERIES_RE.search(mod):
+        return 145_000
+    return 180_000
+
+
+def _has_real_usage(resp: dict[str, Any]) -> bool:
+    u = resp.get("usage")
+    if not isinstance(u, dict):
+        return False
+    if any(int(u.get(k) or 0) > 0 for k in ("input", "cacheRead", "cacheWrite", "output")):
+        return True
+    cost = u.get("cost")
+    return isinstance(cost, dict) and isinstance(cost.get("total"), (int, float)) and not isinstance(cost.get("total"), bool)
 
 CONTINUE_PROMPT = (
     "Your previous response hit the output token limit and was cut off{discarded}. "
@@ -167,13 +195,24 @@ class MeshAgent:
             results = []
             for r in item.get("results") or []:
                 c = str(r.get("content") or "")
-                if len(c) > TRIM_OVER:
+                if len(c) > TRIM_OVER and not _COMPACTED_RE.search(c):
                     cid = str(r.get("id") or "")
-                    # Content-addressed: provider call IDs may repeat across turns.
-                    ref = self.out_dir / f"ctx_{hashlib.sha256(c.encode('utf-8')).hexdigest()[:16]}.txt"
-                    if not ref.exists():
-                        ref.write_text(c, encoding="utf-8")
-                    c = c[:400] + f"\n... [compacted {len(c)} chars; full text in {ref}] ...\n" + c[-300:]
+                    spilled = _SPILLED_RE.search(c)
+                    ref_str = ""
+                    if spilled:
+                        cand = Path(spilled.group(1))
+                        try:
+                            if cand.is_file() and cand.resolve().parent == self.out_dir.resolve():
+                                ref_str = spilled.group(1)
+                        except OSError:
+                            pass
+                    if not ref_str:
+                        # Content-addressed: provider call IDs may repeat across turns.
+                        ref = self.out_dir / f"ctx_{hashlib.sha256(c.encode('utf-8')).hexdigest()[:16]}.txt"
+                        if not ref.exists():
+                            ref.write_text(c, encoding="utf-8")
+                        ref_str = str(ref)
+                    c = c[:400] + f"\n... [compacted {len(c)} chars; full text in {ref_str}] ...\n" + c[-300:]
                     entries.append({"tool_call_id": cid, "content": c})
                     r = {**r, "content": c}
                 results.append(r)
@@ -189,11 +228,24 @@ class MeshAgent:
 
     async def _summarize(self, view: list[dict[str, Any]]) -> tuple[str | None, str]:
         """Ask the model for structured operational state. Never executes tools."""
+        complete = getattr(self.llm, "complete_summary", self.llm.complete)
         try:
-            resp = await self.llm.complete([*view, {"role": "user", "text": COMPACT_PROMPT}])
+            resp = await complete([*view, {"role": "user", "text": COMPACT_PROMPT}])
         except Exception as exc:
             return None, f"summary request failed: {exc}"
-        self._emit_message(resp, purpose="compaction")
+        if _has_real_usage(resp):
+            self._emit_message(resp, purpose="compaction")
+        else:
+            self._record_session(
+                {
+                    "type": "message",
+                    "text": resp.get("text"),
+                    "reasoning": resp.get("reasoning"),
+                    "usage": resp.get("usage") or {},
+                    "stop_reason": resp.get("stop_reason"),
+                    "purpose": "compaction",
+                }
+            )
         text = (resp.get("text") or "").strip()
         if resp.get("api_error"):
             return None, f"summary api error: {resp['api_error']}"
@@ -242,17 +294,51 @@ class MeshAgent:
             + ("\n".join(reversed(kept)) or "none")
         )
 
+    @staticmethod
+    def _tool_output_chars(items: list[dict[str, Any]]) -> int:
+        return sum(
+            len(str(r.get("content") or ""))
+            for item in items
+            if item.get("role") == "tool_results"
+            for r in (item.get("results") or [])
+        )
+
     async def manage_context(self, history: list[dict[str, Any]], *, force: bool = False) -> list[dict[str, Any]]:
-        """Compact history into model-written operational state; return `history` itself if unchanged.
+        """Compact history into masked stale outputs or model-written operational state.
 
         Proactive compaction runs when the last request reached compact_threshold_tok and enough new
-        entries accrued since the previous compaction. `force` (after a context overflow) also trims long
-        tool outputs first. If summarization fails, a deterministic digest still shrinks the history.
+        entries accrued since the previous compaction. Tier 1 masks stale tool outputs before the
+        verbatim suffix in one batch when savings exceed MASK_MIN_SAVED_CHARS; otherwise Tier 2 runs
+        model summarization (falling back to a deterministic digest). `force` (after a context
+        overflow) trims all long tool outputs first.
         """
         if not force and (
             self.last_ctx_tok < self.compact_threshold_tok or len(history) - self.compacted_len < MIN_NEW_ENTRIES
         ):
             return history
+
+        if not force:
+            cut = safe_cut(history)
+            if cut is None:
+                return history
+            masked_prefix, masked_entries = self._trim_tool_outputs(history[:cut])
+            saved_chars = self._tool_output_chars(history[:cut]) - self._tool_output_chars(masked_prefix)
+            if masked_entries and saved_chars >= MASK_MIN_SAVED_CHARS:
+                new = strip_openai_items([*masked_prefix, *history[cut:]])
+                self.compacted_len = len(new)
+                self._record_session(
+                    {
+                        "type": "compaction",
+                        "turn": self.turn,
+                        "ctx_tokens": self.last_ctx_tok,
+                        "method": "mask",
+                        "forced": False,
+                        "entries": masked_entries,
+                        "saved_chars": saved_chars,
+                    }
+                )
+                return new
+
         view, trimmed = self._trim_tool_outputs(history) if force else (history, [])
         if force:
             view = strip_openai_items(view)  # trimmed tool outputs change the replay prefix

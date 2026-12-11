@@ -392,7 +392,14 @@ async def test_anthropic_merges_consecutive_user_turns_in_order(monkeypatch, pro
 
     msgs = sent[0]["messages"]
     assert [m["role"] for m in msgs] == ["user", "assistant", "user"]
-    assert msgs[0]["content"] == [{"type": "text", "text": "task"}, {"type": "text", "text": "[Context compacted] state"}]
+    assert [(b["type"], b["text"]) for b in msgs[0]["content"]] == [
+        ("text", "task"),
+        ("text", "[Context compacted] state"),
+    ]
+    if provider == "anthropic":
+        assert msgs[0]["content"][1]["cache_control"] == {"type": "ephemeral"}
+    else:
+        assert "cache_control" not in msgs[0]["content"][1]
     last = msgs[2]["content"]
     assert [b["type"] for b in last] == ["tool_result", "text"]
     assert last[0]["tool_use_id"] == "c1" and last[1]["text"] == "continue"
@@ -1243,3 +1250,418 @@ def test_zipapp_build_and_cli_version(tmp_path):
         check=True,
     )
     assert proc.stdout.strip() == __version__
+
+
+# ----- Exp 2 (core-efficiency) tests --------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "provider,model,expected",
+    [
+        ("tinker", "thinkingmachines/Inkling-2-Small", 50_000),
+        ("openrouter", "deepseek/deepseek-v4.1-flash-1017", 100_000),
+        ("openrouter", "vendor/ergo-1.0", 100_000),
+        ("anthropic", "claude-opus-5-5", 145_000),
+        ("openrouter", "anthropic/claude-sonnet-4", 145_000),
+        ("openrouter", "qwen/qwen4-max", 145_000),
+        ("openrouter", "z-ai/glm-5.4", 145_000),
+        ("openai", "o3-mini", 145_000),
+        ("openai", "gpt-6.2-astra", 180_000),
+        ("openrouter", "moonshotai/kimi-k3.1-pro", 180_000),
+        ("openrouter", "x-ai/grok-4.7", 180_000),
+        ("google", "gemini-3-pro", 180_000),
+    ],
+)
+def test_default_compact_threshold_model_aware(provider, model, expected):
+    from mesh_agent.agent import default_compact_threshold
+
+    assert default_compact_threshold(provider, model) == expected
+
+
+@pytest.mark.parametrize(
+    "provider,effort,check",
+    [
+        ("openai", "high", lambda b: b.get("tool_choice") == "none" and b.get("reasoning") == {"effort": "low"} and len(b["tools"]) > 0),
+        ("openai", "off", lambda b: b.get("tool_choice") == "none" and b.get("reasoning") == {"effort": "none"}),
+        ("openai", None, lambda b: b.get("tool_choice") == "none" and "reasoning" not in b),
+        ("anthropic", "high", lambda b: b.get("tool_choice") == {"type": "none"} and b.get("output_config") == {"effort": "low"} and len(b["tools"]) > 0),
+        ("anthropic", "off", lambda b: b.get("tool_choice") == {"type": "none"} and b.get("thinking") == {"type": "disabled"} and "output_config" not in b),
+        ("tinker", "high", lambda b: b.get("tools") == [] and "tool_choice" not in b and b.get("output_config") == {"effort": "low"}),
+        ("google", "high", lambda b: b.get("toolConfig") == {"functionCallingConfig": {"mode": "NONE"}} and b["generationConfig"]["thinkingConfig"]["thinkingLevel"] == "LOW"),
+        ("google", "off", lambda b: b.get("toolConfig") == {"functionCallingConfig": {"mode": "NONE"}} and b["generationConfig"]["thinkingConfig"] == {"thinkingBudget": 0}),
+        ("openrouter", "high", lambda b: b.get("tool_choice") == "none" and b.get("reasoning") == {"effort": "low"} and len(b["tools"]) > 0),
+        ("openrouter", "off", lambda b: b.get("tool_choice") == "none" and b.get("reasoning") == {"enabled": False}),
+    ],
+)
+async def test_complete_summary_tool_choice_none_and_effort_across_providers(monkeypatch, provider, effort, check):
+    sent = []
+
+    def fake_post(self, url, headers, body):
+        sent.append(body)
+        if provider == "google":
+            return {"candidates": [{"finishReason": "STOP", "content": {"parts": [{"text": "sum"}]}}]}
+        if provider == "openai":
+            return {"status": "completed", "output": [{"type": "message", "content": [{"type": "output_text", "text": "sum"}]}]}
+        if provider == "openrouter":
+            return {"choices": [{"finish_reason": "stop", "message": {"content": "sum"}}]}
+        return {"content": [{"type": "text", "text": "sum"}], "stop_reason": "end_turn", "usage": {}}
+
+    monkeypatch.setattr(ProxyLLM, "_post", fake_post)
+    cfg = {"provider": provider, "model": "m", "baseUrl": "http://x/v1", "apiKey": "k"}
+    if effort is not None:
+        cfg["effort"] = effort
+    llm = ProxyLLM(cfg, tools=MESH_TOOL_DEFS)
+    orig_effort = llm.effort
+    orig_tools = list(llm.tools)
+    resp = await llm.complete_summary([{"role": "system", "text": "s"}, {"role": "user", "text": "u"}])
+    assert resp["text"] == "sum"
+    assert check(sent[0]), sent[0]
+    assert llm.effort == orig_effort and llm.tools == orig_tools
+
+
+@pytest.mark.parametrize(
+    "cfg_extra,expect_key",
+    [
+        ({}, True),
+        ({"encryptedReasoning": False}, False),
+        ({"encryptedReasoning": False, "promptCacheKey": True}, True),
+        ({"encryptedReasoning": True, "promptCacheKey": False}, False),
+    ],
+)
+async def test_openai_prompt_cache_key_gated_on_encrypted_reasoning_and_config(monkeypatch, cfg_extra, expect_key):
+    sent = []
+    monkeypatch.setattr(ProxyLLM, "_post", lambda self, u, h, b: sent.append(b) or {"status": "completed", "output": []})
+    llm = ProxyLLM({"provider": "openai", "model": "gpt-6.2-astra", "baseUrl": "http://x/v1", "apiKey": "k", **cfg_extra}, tools=MESH_TOOL_DEFS)
+    await llm.complete([{"role": "system", "text": "s"}, {"role": "user", "text": "u"}])
+    assert ("prompt_cache_key" in sent[0]) is expect_key
+    if expect_key:
+        assert sent[0]["prompt_cache_key"] == llm.session_id
+
+    with pytest.raises(ValueError):
+        ProxyLLM({"provider": "openai", "model": "m", "baseUrl": "http://x/v1", "apiKey": "k", "promptCacheKey": "yes"}, tools=MESH_TOOL_DEFS)
+
+
+async def test_anthropic_and_openrouter_cache_breakpoints_capped_at_4_and_guard_empty_text(monkeypatch):
+    sent = []
+
+    def fake_post(self, url, headers, body):
+        sent.append(body)
+        if "messages" in url:
+            return {"content": [], "stop_reason": "end_turn", "usage": {}}
+        return {"choices": [{"finish_reason": "stop", "message": {"content": "ok"}}]}
+
+    monkeypatch.setattr(ProxyLLM, "_post", fake_post)
+    history = [
+        {"role": "system", "text": "sys"},
+        {"role": "user", "text": "u1"},
+        {"role": "assistant", "text": "a1"},
+        {"role": "user", "text": "u2"},
+        {"role": "assistant", "text": "a2"},
+        {"role": "user", "text": ""},  # empty user turn must NOT get cache_control
+    ]
+    anth = ProxyLLM({"provider": "anthropic", "model": "claude-sonnet", "baseUrl": "http://x", "apiKey": "k"}, tools=MESH_TOOL_DEFS)
+    await anth.complete(history)
+    body_a = sent[-1]
+    cc_count = json.dumps(body_a).count('"cache_control"')
+    assert cc_count == 4
+    assert body_a["messages"][-1]["content"] == ""  # empty user message untouched
+
+    orr = ProxyLLM({"provider": "openrouter", "model": "anthropic/claude-sonnet", "baseUrl": "http://x/v1", "apiKey": "k"}, tools=MESH_TOOL_DEFS)
+    await orr.complete(history)
+    body_o = sent[-1]
+    assert json.dumps(body_o).count('"cache_control"') == 4
+    assert body_o["messages"][-1]["content"] == ""
+
+
+async def test_google_function_call_id_conditional_echo(monkeypatch):
+    sent = []
+
+    def fake_post(self, url, headers, body):
+        sent.append(body)
+        if len(sent) == 1:
+            return {
+                "candidates": [{
+                    "finishReason": "STOP",
+                    "content": {
+                        "parts": [
+                            {"functionCall": {"id": "call_g1", "name": "bash", "args": {"command": "id"}}},
+                            {"functionCall": {"name": "bash", "args": {"command": "pwd"}}},
+                        ]
+                    },
+                }]
+            }
+        return {"candidates": [{"finishReason": "STOP", "content": {"parts": [{"text": "ok"}]}}]}
+
+    monkeypatch.setattr(ProxyLLM, "_post", fake_post)
+    goog = ProxyLLM({"provider": "google", "model": "gemini-3", "baseUrl": "http://x/v1beta", "apiKey": "k"}, tools=MESH_TOOL_DEFS)
+    r1 = await goog.complete([{"role": "system", "text": "s"}, {"role": "user", "text": "go"}])
+    assert r1["tool_calls"][0]["id"] == "call_g1"
+    assert r1["tool_calls"][1]["id"].startswith("gc_")
+
+    await goog.complete([
+        {"role": "system", "text": "s"},
+        {"role": "user", "text": "go"},
+        {"role": "assistant", "text": "", "tool_calls": r1["tool_calls"], "google_parts": r1["google_parts"]},
+        {
+            "role": "tool_results",
+            "results": [
+                {"id": r1["tool_calls"][0]["id"], "name": "bash", "content": "uid=0", "is_error": False},
+                {"id": r1["tool_calls"][1]["id"], "name": "bash", "content": "/root", "is_error": False},
+            ],
+        },
+    ])
+    resp_parts = sent[1]["contents"][-1]["parts"]
+    assert resp_parts[0]["functionResponse"]["id"] == "call_g1"
+    assert "id" not in resp_parts[1]["functionResponse"]
+
+
+@pytest.mark.parametrize(
+    "status,body,expected",
+    [
+        (400, "The input token count (250000) exceeds the maximum number of tokens allowed (200000).", True),
+        (400, "Range of input length should be [1, 129024]", True),
+        (400, "invalid parameter: input length must be positive integer", False),
+        (413, "payload too large", True),
+    ],
+)
+def test_context_overflow_detects_google_and_qwen_dashscope(status, body, expected):
+    assert HTTPStatusError(status, body).is_context_overflow is expected
+
+
+def test_post_retries_openrouter_http200_transient_errors_and_not_4xx(monkeypatch):
+    payloads = [
+        b'{"error": {"code": 429, "message": "rate limited"}}',
+        b'{"choices": [{"error": {"code": "502", "message": "bad gateway"}}]}',
+        b'{"choices": [{"finish_reason": "stop", "message": {"content": "ok"}}]}',
+    ]
+    calls = 0
+
+    class FakeResp:
+        def __init__(self, raw):
+            self._raw = raw
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self):
+            return self._raw
+
+    def fake_urlopen(req, timeout=None):
+        nonlocal calls
+        raw = payloads[calls]
+        calls += 1
+        return FakeResp(raw)
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    llm = ProxyLLM(
+        {"provider": "openrouter", "model": "moonshotai/kimi-k3.1-pro", "baseUrl": "http://x/v1", "apiKey": "k"},
+        tools=MESH_TOOL_DEFS,
+        max_retries=4,
+        retry_base_sec=0.0,
+    )
+    out = llm._post("http://x/v1/chat/completions", {}, {})
+    assert out["choices"][0]["message"]["content"] == "ok"
+    assert calls == 3
+
+    # Non-retryable 400 inside HTTP 200 must NOT be retried.
+    payloads[:] = [b'{"error": {"code": 400, "message": "bad request"}}']
+    calls = 0
+    out_400 = llm._post("http://x/v1/chat/completions", {}, {})
+    assert out_400["error"]["code"] == 400
+    assert calls == 1
+
+
+def test_post_retry_after_numeric_http_date_capped_and_interruptible(monkeypatch):
+    from datetime import datetime, timedelta, timezone
+    from email.utils import format_datetime
+    import urllib.error
+    from mesh_agent.llm import _parse_retry_after
+
+    assert _parse_retry_after("5") == 5.0
+    assert _parse_retry_after("999") == 30.0
+    assert _parse_retry_after("nan") is None
+    assert _parse_retry_after("inf") is None
+    future = format_datetime(datetime.now(timezone.utc) + timedelta(seconds=10), usegmt=True)
+    parsed = _parse_retry_after(future)
+    assert parsed is not None and 0.0 < parsed <= 12.0
+
+    waits = []
+    llm = ProxyLLM({"provider": "openai", "model": "m", "baseUrl": "http://x/v1", "apiKey": "k"}, tools=MESH_TOOL_DEFS, max_retries=2)
+
+    def fake_wait(delay):
+        waits.append(delay)
+        return False
+
+    attempts = 0
+
+    class FakeResp:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self):
+            return b'{"ok": true}'
+
+    def fake_urlopen(req, timeout=None):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise urllib.error.HTTPError(req.full_url, 429, "Too Many Requests", {"Retry-After": "120"}, io.BytesIO(b"slow"))
+        return FakeResp()
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(llm, "_wait_retry", fake_wait)
+    assert llm._post("http://x/v1/responses", {}, {}) == {"ok": True}
+    assert waits == [30.0]
+
+    # Cancel interrupts backoff immediately.
+    llm2 = ProxyLLM({"provider": "openai", "model": "m", "baseUrl": "http://x/v1", "apiKey": "k"}, tools=MESH_TOOL_DEFS)
+    llm2.cancel()
+    assert llm2._wait_retry(10.0) is True
+
+
+async def test_tier1_batch_stale_output_masking_double_spill_and_hysteresis(tmp_path):
+    llm = SummarizingLLM(summarize=lambda h: reply("## Objective, scope, and constraints\nsummarized"))
+    events = []
+    agent = compaction_agent(tmp_path, llm, events)
+
+    # Create a real spilled file in out_dir and embed its marker in turn 0.
+    spilled_log = agent.out_dir / "t1_0.log"
+    spilled_log.write_text("S" * 50000, encoding="utf-8")
+    spilled_stub = ("H" * 6000) + f"\n\n... [spilled 50000 bytes / 100 lines to {spilled_log}] ...\n\n" + ("T" * 6000)
+
+    history = with_openai_items(make_history(
+        8,
+        content=lambda i: spilled_stub if i == 0 else ("X" * 9000),
+    ))
+    new = await agent.manage_context(history)
+
+    # Tier 1 masked stale outputs (>= 24KB saved) with zero LLM summary calls.
+    assert llm.summary_requests == []
+    assert events == []
+    assert not any("openai_items" in m for m in new)
+    assert_tool_pairs_intact(new)
+    # Turn 0 reused the existing spill path (no redundant ctx_*.txt copy for spilled output).
+    t0_content = new[3]["results"][0]["content"]
+    assert str(spilled_log) in t0_content
+    # Recent suffix (last 3 turns = 6 entries) stayed untouched verbatim.
+    assert new[-1]["results"][0]["content"] == "X" * 9000
+
+    # Newly stale suffix turns (3 * 9KB > 24KB) trigger one more Tier-1 mask before Tier-2 summary.
+    for j in range(4):
+        new.extend(tool_turn(20 + j, content=f"tiny {j}"))
+    masked2 = await agent.manage_context(new)
+    assert llm.summary_requests == []
+    # Hysteresis: once no >= 24KB stale outputs remain, Tier 2 summary fires.
+    for j in range(4):
+        masked2.extend(tool_turn(30 + j, content=f"tiny {j}"))
+    summarized = await agent.manage_context(masked2)
+    assert len(llm.summary_requests) == 1
+    assert summarized[2]["compaction"] is True
+
+    # Failed empty-usage _summarize must NOT emit a zero-usage stdout message (protects cost_usd).
+    events2 = []
+    empty_err_llm = SummarizingLLM(summarize=lambda h: {"text": None, "reasoning": None, "tool_calls": [], "usage": {}, "api_error": "upstream"})
+    agent2 = compaction_agent(tmp_path / "a2", empty_err_llm, events2)
+    await agent2.manage_context(make_history(8))
+    assert events2 == []
+
+
+async def test_bash_nonzero_exit_is_not_tool_error(tmp_path, monkeypatch):
+    real_exec = asyncio.create_subprocess_exec
+
+    async def py_exec(prog, flag, code, **kwargs):
+        return await real_exec(sys.executable, "-u", "-c", code, **kwargs)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", py_exec)
+    ex = ToolExecutor(out_dir=tmp_path / "out")
+    out, is_err = await ex.execute("bash", {"command": "import sys; print('no match'); sys.exit(1)"}, "t1_0")
+    assert is_err is False
+    assert "no match" in out and "[exit code 1]" in out
+
+    out_empty, is_err_empty = await ex.execute("bash", {"command": "   "}, "t1_1")
+    assert is_err_empty is True and "empty command" in out_empty
+
+
+async def test_edit_multi_hunk_atomic_and_parallel_lock_prevents_clobber(tmp_path):
+    ex = ToolExecutor(out_dir=tmp_path / "out")
+    f = tmp_path / "app.py"
+    f.write_text("a = 1\nb = 2\nc = 3\n", encoding="utf-8")
+
+    # Atomic failure on hunk 2 leaves file untouched.
+    out, is_err = await ex.execute(
+        "edit",
+        {"path": str(f), "edits": [{"old_text": "a = 1", "new_text": "a = 10"}, {"old_text": "missing", "new_text": "x"}]},
+        "t1_0",
+    )
+    assert is_err is True and "hunk 2" in out
+    assert f.read_text(encoding="utf-8") == "a = 1\nb = 2\nc = 3\n"
+
+    # Reject specifying both old_text and edits.
+    out_both, is_err_both = await ex.execute(
+        "edit",
+        {"path": str(f), "old_text": "a = 1", "new_text": "a = 2", "edits": [{"old_text": "b = 2", "new_text": "b = 20"}]},
+        "t1_1",
+    )
+    assert is_err_both is True and "not both" in out_both
+
+    # Atomic multi-hunk succeeds in one call.
+    out_ok, is_err_ok = await ex.execute(
+        "edit",
+        {"path": str(f), "edits": [{"old_text": "a = 1", "new_text": "a = 10"}, {"old_text": "c = 3", "new_text": "c = 30"}]},
+        "t1_2",
+    )
+    assert is_err_ok is False and "2 edits" in out_ok
+    assert f.read_text(encoding="utf-8") == "a = 10\nb = 2\nc = 30\n"
+
+    # Concurrent parallel edits to the same file serialize via per-file lock without clobbering.
+    r1, r2 = await asyncio.gather(
+        ex.execute("edit", {"path": str(f), "old_text": "a = 10", "new_text": "a = 100"}, "t2_0"),
+        ex.execute("edit", {"path": str(f), "old_text": "b = 2", "new_text": "b = 200"}, "t2_1"),
+    )
+    assert r1[1] is False and r2[1] is False
+    assert f.read_text(encoding="utf-8") == "a = 100\nb = 200\nc = 30\n"
+
+
+async def test_pump_caps_memory_and_drains_to_eof():
+    from mesh_agent.tools import _pump
+
+    reader = asyncio.StreamReader()
+    reader.feed_data(b"A" * 1000)
+    reader.feed_data(b"B" * 1000)
+    reader.feed_eof()
+    chunks = []
+    dropped = [0]
+    await _pump(reader, chunks, max_bytes=600, dropped=dropped)
+    assert b"".join(chunks) == b"A" * 600
+    assert dropped == [1400]
+    assert reader.at_eof()
+
+
+async def test_read_offset_past_eof_header_not_inverted(tmp_path, monkeypatch):
+    f = tmp_path / "short.txt"
+    f.write_text("one\ntwo\n", encoding="utf-8")
+    ex = ToolExecutor(out_dir=tmp_path / "out")
+    out, is_err = await ex.execute("read", {"path": str(f), "offset": 100, "limit": 10}, "t1_0")
+    assert is_err is False
+    assert "no lines in range from 100 (file has 2 lines)" in out
+    assert "100-99" not in out
+
+    monkeypatch.setattr("mesh_agent.tools._ssh_run", lambda target, script, timeout_s=20.0: (0, b"__MESH_TOTAL__ 2\n", ""))
+    out_r, is_err_r = await ex.execute("read", {"path": "/etc/short", "offset": 100, "limit": 10, "host": "root@web"}, "t1_1")
+    assert is_err_r is False
+    assert "no lines in range from 100 (file has 2 lines)" in out_r
+
+
+def test_terminal_echo_only_helper():
+    from mesh_agent.tools import _is_echo_only
+
+    assert _is_echo_only(bytearray(b"ls -la\r\n"), "ls -la\n") is True
+    assert _is_echo_only(bytearray(b"ls -l"), "ls -la\n") is True
+    assert _is_echo_only(bytearray(b"ls -la\r\ntotal 0\r\n"), "ls -la\n") is False
+    assert _is_echo_only(bytearray(b"partial"), "") is False

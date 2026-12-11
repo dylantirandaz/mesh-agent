@@ -6,6 +6,7 @@ import codecs
 import math
 import os
 from pathlib import Path
+import posixpath
 import shlex
 import shutil
 import signal
@@ -17,7 +18,8 @@ from typing import Any
 
 _TERMINAL_ACTIONS = ("start", "send", "poll", "stop")
 _TERMINAL_BACKLOG = 256 * 1024  # reader pauses (kernel PTY buffer applies backpressure) beyond this
-_TERMINAL_QUIET_S = 0.05  # output-free interval that ends a wait once some output arrived
+_TERMINAL_QUIET_S = 0.25  # output-free interval that ends a wait once non-echo output arrived
+_BASH_MAX_BUFFER_BYTES = 16 * 1024 * 1024  # in-memory capture cap; excess is drained to EOF
 
 
 MESH_TOOL_DEFS: list[dict[str, Any]] = [
@@ -56,18 +58,31 @@ MESH_TOOL_DEFS: list[dict[str, Any]] = [
     {
         "name": "edit",
         "description": (
-            "Atomically replace one unique exact substring in a file while preserving ownership and permissions. "
+            "Atomically replace one unique exact substring (old_text/new_text) or multiple unique exact "
+            "substrings (edits list) in a file while preserving ownership and permissions. "
             "Optionally set host to edit over SSH."
         ),
         "parameters": {
             "type": "object",
             "properties": {
                 "path": {"type": "string", "description": "File path to edit."},
-                "old_text": {"type": "string", "description": "Exact unique substring to replace."},
-                "new_text": {"type": "string", "description": "Replacement text."},
+                "old_text": {"type": "string", "description": "Exact unique substring to replace (single-hunk mode)."},
+                "new_text": {"type": "string", "description": "Replacement text (single-hunk mode)."},
+                "edits": {
+                    "type": "array",
+                    "description": "Optional list of {old_text, new_text} replacements applied atomically in order.",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "old_text": {"type": "string", "description": "Exact unique substring to replace."},
+                            "new_text": {"type": "string", "description": "Replacement text."},
+                        },
+                        "required": ["old_text", "new_text"],
+                    },
+                },
                 "host": {"type": "string", "description": "Optional SSH host (or user@host); omit for local filesystem."},
             },
-            "required": ["path", "old_text", "new_text"],
+            "required": ["path"],
         },
     },
     {
@@ -119,11 +134,39 @@ def _kill_group(proc: asyncio.subprocess.Process) -> None:
         pass
 
 
-async def _pump(stream: asyncio.StreamReader | None, chunks: list[bytes]) -> None:
+async def _pump(
+    stream: asyncio.StreamReader | None,
+    chunks: list[bytes],
+    *,
+    max_bytes: int = _BASH_MAX_BUFFER_BYTES,
+    dropped: list[int] | None = None,
+) -> None:
     if stream is None:
         return
+    kept = 0
     while chunk := await stream.read(65536):
-        chunks.append(chunk)
+        if kept < max_bytes:
+            room = max_bytes - kept
+            if len(chunk) <= room:
+                chunks.append(chunk)
+                kept += len(chunk)
+            else:
+                chunks.append(chunk[:room])
+                kept += room
+                if dropped is not None:
+                    dropped[0] += len(chunk) - room
+        elif dropped is not None:
+            dropped[0] += len(chunk)
+
+
+def _is_echo_only(pending: bytearray, sent_line: str) -> bool:
+    """Return True if buffered PTY bytes contain only a prefix/exact echo of sent_line."""
+    if not sent_line or not pending:
+        return False
+    if len(pending) > len(sent_line.encode("utf-8")) * 2 + 4:
+        return False
+    norm = bytes(pending).decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+    return sent_line.startswith(norm)
 
 
 def _ssh_run(target: str, script: str, timeout_s: float = 20.0) -> tuple[int, bytes, str]:
@@ -190,8 +233,8 @@ class _Terminal:
     def exit_code(self) -> int | None:
         return self.proc.poll()
 
-    async def wait_output(self, timeout_s: float) -> None:
-        """Wait up to timeout_s for output; once output arrives, return after a short quiet period."""
+    async def wait_output(self, timeout_s: float, *, sent_line: str = "") -> None:
+        """Wait up to timeout_s for output; once non-echo output arrives, return after a quiet period."""
         deadline = self.loop.time() + timeout_s
         self.read_available(drain=True)
         while not self.closing:
@@ -201,7 +244,7 @@ class _Terminal:
             remaining = deadline - self.loop.time()
             if remaining <= 0 or len(self.pending) >= _TERMINAL_BACKLOG:
                 return
-            have_output = bool(self.pending)
+            have_output = bool(self.pending) and not _is_echo_only(self.pending, sent_line)
             self.activity.clear()
             try:
                 await asyncio.wait_for(
@@ -280,6 +323,17 @@ class ToolExecutor:
         self.output_cap = max(4096, int(output_cap))
         self._terminals: dict[str, _Terminal] = {}
         self._starting_terminals: set[str] = set()
+        self._file_locks: dict[tuple[str, str], asyncio.Lock] = {}
+
+    def _path_lock(self, path_str: str, host: str | None) -> asyncio.Lock:
+        norm_host = host.strip() if host and str(host).strip() else ""
+        norm_path = os.path.realpath(path_str) if not norm_host else posixpath.normpath(path_str)
+        key = (norm_host, norm_path)
+        lock = self._file_locks.get(key)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._file_locks[key] = lock
+        return lock
 
     async def close(self) -> None:
         """Stop every terminal session. Safe to call repeatedly."""
@@ -384,7 +438,8 @@ class ToolExecutor:
             proc = await asyncio.create_subprocess_shell(command, **kwargs)
 
         chunks: list[bytes] = []
-        reader = asyncio.create_task(_pump(proc.stdout, chunks))
+        dropped = [0]
+        reader = asyncio.create_task(_pump(proc.stdout, chunks, dropped=dropped))
         timed_out = False
         try:
             async def wait_for_shell() -> None:
@@ -422,6 +477,8 @@ class ToolExecutor:
 
         text = b"".join(chunks).decode("utf-8", errors="replace") if chunks else ""
         rc = -1 if timed_out else (proc.returncode or 0)
+        if dropped[0] > 0:
+            text = f"{text}\n[output exceeded {_BASH_MAX_BUFFER_BYTES} bytes; {dropped[0]} trailing bytes dropped]".strip()
         if held_open:
             text = f"{text}\n[a background process still holds stdout; redirect it (>file 2>&1 &) to keep it running reliably]".strip()
         if timed_out:
@@ -430,7 +487,7 @@ class ToolExecutor:
             text = f"{text}\n[exit code {rc}]".strip()
         elif not text.strip():
             text = "(no output, exit code 0)"
-        return self.spill_if_needed(text, tag), (timed_out or rc != 0)
+        return self.spill_if_needed(text, tag), timed_out
 
     def _exec_read_sync(self, path_str: str, offset: int, limit: int, host: str | None, tag: str) -> tuple[str, bool]:
         if not path_str.strip():
@@ -452,8 +509,11 @@ class ToolExecutor:
                             numbered.append(f"{total:5d} | {clean}")
             except Exception as exc:
                 return f"error reading {path_str}: {exc}", True
-            hdr = f"[{path_str}: lines {off}-{min(total, off + len(numbered) - 1)} of {total}]"
-            return self.spill_if_needed(hdr + "\n" + "\n".join(numbered), tag), False
+            if numbered:
+                hdr = f"[{path_str}: lines {off}-{off + len(numbered) - 1} of {total}]"
+            else:
+                hdr = f"[{path_str}: no lines in range from {off} (file has {total} lines)]"
+            return self.spill_if_needed(hdr + ("\n" + "\n".join(numbered) if numbered else ""), tag), False
 
         end = off + lim - 1
         script = (
@@ -473,13 +533,52 @@ class ToolExecutor:
         if lines and lines[0].startswith("__MESH_TOTAL__ "):
             total = lines[0].split(" ", 1)[1].strip()
             body = lines[1:]
-        hdr = f"[{target}:{path_str}: lines {off}-{off + max(0, len(body) - 1)} of {total}]"
-        return self.spill_if_needed(hdr + "\n" + "\n".join(body), tag), False
+        if body:
+            hdr = f"[{target}:{path_str}: lines {off}-{off + len(body) - 1} of {total}]"
+        else:
+            hdr = f"[{target}:{path_str}: no lines in range from {off} (file has {total} lines)]"
+        return self.spill_if_needed(hdr + ("\n" + "\n".join(body) if body else ""), tag), False
 
-    def _exec_edit_sync(self, path_str: str, old_text: str, new_text: str, host: str | None) -> tuple[str, bool]:
+    @staticmethod
+    def _parse_edit_hunks(args: dict[str, Any]) -> tuple[list[tuple[str, str]] | None, str | None]:
+        raw_edits = args.get("edits")
+        has_single = "old_text" in args or "new_text" in args
+        if raw_edits is not None:
+            if has_single and (args.get("old_text") is not None or args.get("new_text") is not None):
+                return None, "error: specify either old_text/new_text or edits, not both"
+            if not isinstance(raw_edits, list) or not raw_edits:
+                return None, "error: edits must be a non-empty list of {old_text, new_text} objects"
+            hunks: list[tuple[str, str]] = []
+            for idx, item in enumerate(raw_edits, 1):
+                if not isinstance(item, dict):
+                    return None, f"error: edits[{idx}] must be an object with old_text and new_text"
+                old_s = item.get("old_text")
+                new_s = item.get("new_text")
+                if not isinstance(old_s, str) or not old_s:
+                    return None, f"error: edits[{idx}].old_text must be a non-empty string"
+                if not isinstance(new_s, str):
+                    return None, f"error: edits[{idx}].new_text must be a string"
+                hunks.append((old_s, new_s))
+            return hunks, None
+        old_text = args.get("old_text")
+        new_text = args.get("new_text")
+        if not isinstance(old_text, str) or not old_text:
+            return None, "error: old_text must be non-empty"
+        if new_text is None:
+            new_text = ""
+        elif not isinstance(new_text, str):
+            return None, "error: new_text must be a string"
+        return [(old_text, new_text)], None
+
+    def _exec_edit_sync(
+        self,
+        path_str: str,
+        hunks: list[tuple[str, str]],
+        host: str | None,
+    ) -> tuple[str, bool]:
         if not path_str.strip():
             return "error: empty path", True
-        if not old_text:
+        if not hunks:
             return "error: old_text must be non-empty", True
         target = host.strip() if host and str(host).strip() else None
 
@@ -510,21 +609,33 @@ class ToolExecutor:
         except UnicodeDecodeError:
             return f"edit error ({label}): file is not valid UTF-8; use bash", True
 
-        count = content.count(old_text)
-        if count == 0:
-            return f"edit error ({label}): old_text not found; use read() to inspect exact lines.", True
-        if count > 1:
-            return f"edit error ({label}): old_text matched {count} times; provide more surrounding context so it is unique.", True
+        updated = content
+        first_span: tuple[int, int] | None = None
+        multi = len(hunks) > 1
+        for i, (old_text, new_text) in enumerate(hunks, 1):
+            prefix = f"hunk {i} " if multi else ""
+            count = updated.count(old_text)
+            if count == 0:
+                return f"edit error ({label}): {prefix}old_text not found; use read() to inspect exact lines.", True
+            if count > 1:
+                return (
+                    f"edit error ({label}): {prefix}old_text matched {count} times; "
+                    "provide more surrounding context so it is unique."
+                ), True
+            idx = updated.find(old_text)
+            if first_span is None:
+                start_ln = updated[:idx].count("\n") + 1
+                first_span = (start_ln, start_ln + new_text.count("\n"))
+            updated = updated[:idx] + new_text + updated[idx + len(old_text) :]
 
-        idx = content.find(old_text)
-        updated = content[:idx] + new_text + content[idx + len(old_text) :]
         out_bytes = updated.encode("utf-8")
         err_msg = self._write_bytes(path_str, out_bytes, target)
         if err_msg:
             return f"edit error ({label}): {err_msg}", True
 
-        start_ln = content[:idx].count("\n") + 1
-        end_ln = start_ln + new_text.count("\n")
+        if multi:
+            return f"Edited {label} atomically ({len(hunks)} edits, {len(out_bytes)} bytes).", False
+        start_ln, end_ln = first_span or (1, 1)
         return f"Edited {label} atomically (lines {start_ln}-{end_ln}, {len(out_bytes)} bytes).", False
 
     def _exec_write_sync(self, path_str: str, content: str, host: str | None) -> tuple[str, bool]:
@@ -596,6 +707,7 @@ class ToolExecutor:
         async with term.lock:
             if term.closed or term.closing:
                 return f"error: session {session!r} is stopped", True
+            sent_line = ""
             if action == "send":
                 if term.exit_code() is not None:
                     term.read_available(drain=True)
@@ -607,7 +719,9 @@ class ToolExecutor:
                     return f"error: write to session {session!r} failed: {exc}", True
                 if written < len(data):
                     return f"error: only {written} bytes of input were accepted by session {session!r}", True
-            await term.wait_output(timeout_s)
+                if input_text.endswith(("\n", "\r")):
+                    sent_line = input_text.replace("\r\n", "\n").replace("\r", "\n")
+            await term.wait_output(timeout_s, sent_line=sent_line)
             return self._render_terminal(term, term.take(), tag), False
 
     async def _terminal_start(self, session: str, command: str, timeout_s: float, tag: str) -> tuple[str, bool]:
@@ -680,20 +794,27 @@ class ToolExecutor:
                     tag,
                 )
             if name == "edit":
-                return await asyncio.to_thread(
-                    self._exec_edit_sync,
-                    str(args.get("path") or ""),
-                    str(args.get("old_text") or ""),
-                    str(args.get("new_text") or ""),
-                    args.get("host"),
-                )
+                path_str = str(args.get("path") or "")
+                if not path_str.strip():
+                    return "error: empty path", True
+                hunks, parse_err = self._parse_edit_hunks(args)
+                if parse_err is not None or hunks is None:
+                    return parse_err or "error: invalid edit arguments", True
+                host = args.get("host")
+                async with self._path_lock(path_str, host):
+                    return await asyncio.to_thread(self._exec_edit_sync, path_str, hunks, host)
             if name == "write":
-                return await asyncio.to_thread(
-                    self._exec_write_sync,
-                    str(args.get("path") or ""),
-                    str(args.get("content") or ""),
-                    args.get("host"),
-                )
+                path_str = str(args.get("path") or "")
+                if not path_str.strip():
+                    return "error: empty path", True
+                host = args.get("host")
+                async with self._path_lock(path_str, host):
+                    return await asyncio.to_thread(
+                        self._exec_write_sync,
+                        path_str,
+                        str(args.get("content") or ""),
+                        host,
+                    )
             if name == "bash":
                 return await self.exec_bash(
                     str(args.get("command") or ""),

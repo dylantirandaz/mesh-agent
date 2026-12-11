@@ -1,10 +1,14 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 import http.client
 import json
+import math
 import random
 import re
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -14,11 +18,85 @@ from typing import Any
 
 _TRAIL_RE = re.compile(r",\s*([}\]])")
 _RETRYABLE_HTTP = {429, 500, 502, 503, 504, 529}
+_MAX_RETRY_AFTER_S = 30.0
+_OVERFLOW_MARKERS = (
+    "too long",
+    "context",
+    "too many tokens",
+    "token limit",
+    "maximum number of tokens",
+    "range of input length",
+)
 _GOOGLE_THINKING_LEVELS = {
     "minimal": "MINIMAL",
     "low": "LOW",
     "medium": "MEDIUM",
 }
+
+
+def _parse_retry_after(header: str | None, *, cap_s: float = _MAX_RETRY_AFTER_S) -> float | None:
+    if not header:
+        return None
+    val = str(header).strip()
+    if not val:
+        return None
+    try:
+        secs = float(val)
+        if math.isfinite(secs):
+            return max(0.0, min(cap_s, secs))
+        return None
+    except ValueError:
+        pass
+    try:
+        dt = parsedate_to_datetime(val)
+    except (TypeError, ValueError, IndexError):
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    delta = (dt - datetime.now(timezone.utc)).total_seconds()
+    return max(0.0, min(cap_s, delta))
+
+
+def _retryable_http200_error(payload: Any) -> int | None:
+    if not isinstance(payload, dict):
+        return None
+    errors: list[Any] = [payload.get("error")]
+    choices = payload.get("choices")
+    if isinstance(choices, list) and choices and isinstance(choices[0], dict):
+        errors.append(choices[0].get("error"))
+    for err in errors:
+        if not isinstance(err, dict):
+            continue
+        code = err.get("code")
+        if isinstance(code, bool) or code is None:
+            continue
+        try:
+            code_int = int(code)
+        except (TypeError, ValueError):
+            continue
+        if code_int in _RETRYABLE_HTTP:
+            return code_int
+    return None
+
+
+def _mark_anthropic_user_cache(msg: dict[str, Any], ephemeral: dict[str, str]) -> dict[str, Any] | None:
+    content = msg.get("content")
+    if isinstance(content, str):
+        if not content:
+            return None
+        return {**msg, "content": [{"type": "text", "text": content, "cache_control": ephemeral}]}
+    if isinstance(content, list) and content:
+        for idx in range(len(content) - 1, -1, -1):
+            blk = content[idx]
+            if not isinstance(blk, dict):
+                continue
+            if blk.get("type") == "text" and not blk.get("text"):
+                continue
+            if "cache_control" in blk:
+                return None
+            new_content = [*content[:idx], {**blk, "cache_control": ephemeral}, *content[idx + 1 :]]
+            return {**msg, "content": new_content}
+    return None
 
 
 def _is_number(value: Any) -> bool:
@@ -107,7 +185,7 @@ class HTTPStatusError(RuntimeError):
         if self.status == 413:
             return True
         text = self.body.lower()
-        return self.status == 400 and any(k in text for k in ("too long", "context", "too many tokens", "token limit"))
+        return self.status == 400 and any(k in text for k in _OVERFLOW_MARKERS)
 
 
 class ProxyLLM:
@@ -130,6 +208,10 @@ class ProxyLLM:
         self.encrypted_reasoning = cfg.get("encryptedReasoning", True)
         if not isinstance(self.encrypted_reasoning, bool):
             raise ValueError(f"encryptedReasoning must be a boolean, got {self.encrypted_reasoning!r}")
+        raw_cache_key = cfg.get("promptCacheKey", self.encrypted_reasoning)
+        if not isinstance(raw_cache_key, bool):
+            raise ValueError(f"promptCacheKey must be a boolean, got {raw_cache_key!r}")
+        self.prompt_cache_key = raw_cache_key
         raw_timeout = cfg.get("requestTimeout")
         self.request_timeout = 900.0 if raw_timeout is None else float(raw_timeout)
         if isinstance(raw_timeout, bool) or self.request_timeout <= 0:
@@ -138,6 +220,18 @@ class ProxyLLM:
         self.max_retries = max_retries
         self.retry_base_sec = retry_base_sec
         self.session_id = uuid.uuid4().hex
+        self._cancel = threading.Event()
+
+    def cancel(self) -> None:
+        """Interrupt any in-flight retry backoff sleep."""
+        self._cancel.set()
+
+    def _wait_retry(self, delay: float) -> bool:
+        if self._cancel.is_set():
+            return True
+        if delay <= 0:
+            return False
+        return self._cancel.wait(delay)
 
     def _post(self, url: str, headers: dict[str, str], payload: dict[str, Any]) -> dict[str, Any]:
         data = json.dumps(payload).encode("utf-8")
@@ -151,7 +245,12 @@ class ProxyLLM:
             )
             try:
                 with urllib.request.urlopen(req, timeout=self.request_timeout) as resp:
-                    return json.loads(resp.read().decode("utf-8", errors="replace"))
+                    parsed = json.loads(resp.read().decode("utf-8", errors="replace"))
+                if _retryable_http200_error(parsed) is not None and attempt + 1 < self.max_retries:
+                    delay = min(20.0, self.retry_base_sec * (2**attempt)) + random.uniform(0.0, 0.5)
+                    if not self._wait_retry(delay):
+                        continue
+                return parsed
             except urllib.error.HTTPError as exc:
                 body = ""
                 try:
@@ -160,29 +259,53 @@ class ProxyLLM:
                     pass
                 last_err = HTTPStatusError(exc.code, body)
                 if exc.code in _RETRYABLE_HTTP and attempt + 1 < self.max_retries:
-                    time.sleep(min(20.0, self.retry_base_sec * (2**attempt)) + random.uniform(0.0, 0.5))
-                    continue
+                    retry_after = _parse_retry_after(exc.headers.get("Retry-After") if exc.headers else None)
+                    delay = (
+                        retry_after
+                        if retry_after is not None
+                        else min(20.0, self.retry_base_sec * (2**attempt)) + random.uniform(0.0, 0.5)
+                    )
+                    if not self._wait_retry(delay):
+                        continue
                 raise last_err from exc
             except (http.client.HTTPException, OSError, ValueError) as exc:
                 last_err = exc
                 if attempt + 1 < self.max_retries:
-                    time.sleep(min(20.0, self.retry_base_sec * (2**attempt)))
-                    continue
+                    if not self._wait_retry(min(20.0, self.retry_base_sec * (2**attempt))):
+                        continue
                 raise
         raise last_err or RuntimeError("LLM request failed")
 
-    async def complete(self, history: list[dict[str, Any]]) -> dict[str, Any]:
+    async def complete(
+        self,
+        history: list[dict[str, Any]],
+        *,
+        tool_choice: str | None = None,
+        effort: str | None = None,
+    ) -> dict[str, Any]:
+        eff = self.effort if effort is None else effort
         if self.provider == "openrouter":
-            return await self._complete_openrouter(history)
+            return await self._complete_openrouter(history, tool_choice=tool_choice, effort=eff)
         if self.provider in ("anthropic", "tinker"):
-            return await self._complete_anthropic(history)
+            return await self._complete_anthropic(history, tool_choice=tool_choice, effort=eff)
         if self.provider == "openai":
-            return await self._complete_openai_responses(history)
+            return await self._complete_openai_responses(history, tool_choice=tool_choice, effort=eff)
         if self.provider == "google":
-            return await self._complete_google(history)
+            return await self._complete_google(history, tool_choice=tool_choice, effort=eff)
         raise ValueError(f"Unsupported provider: {self.provider}")
 
-    async def _complete_openrouter(self, history: list[dict[str, Any]]) -> dict[str, Any]:
+    async def complete_summary(self, history: list[dict[str, Any]]) -> dict[str, Any]:
+        """Run a fast, tool-disabled compaction summary without mutating shared LLM state."""
+        summary_effort = self.effort if self.effort in (None, "off", "minimal", "low") else "low"
+        return await self.complete(history, tool_choice="none", effort=summary_effort)
+
+    async def _complete_openrouter(
+        self,
+        history: list[dict[str, Any]],
+        *,
+        tool_choice: str | None = None,
+        effort: str | None = None,
+    ) -> dict[str, Any]:
         msgs: list[dict[str, Any]] = []
         for item in history:
             role = item["role"]
@@ -214,18 +337,25 @@ class ProxyLLM:
             for t in self.tools
         ]
         if any(k in self.model.lower() for k in ("claude", "anthropic", "gemini")):
+            breakpoints = 0
             if tools_payload:
                 tools_payload[-1]["cache_control"] = {"type": "ephemeral"}
-            if msgs and msgs[0].get("role") == "system":
+                breakpoints += 1
+            if msgs and msgs[0].get("role") == "system" and isinstance(msgs[0].get("content"), str) and msgs[0]["content"]:
                 msgs[0]["content"] = [
                     {"type": "text", "text": msgs[0]["content"], "cache_control": {"type": "ephemeral"}}
                 ]
+                breakpoints += 1
+            marked_turns = 0
             for m in reversed(msgs):
-                if m.get("role") in ("user", "tool") and isinstance(m.get("content"), str):
+                if breakpoints >= 4 or marked_turns >= 2:
+                    break
+                if m.get("role") in ("user", "tool") and isinstance(m.get("content"), str) and m["content"]:
                     m["content"] = [
                         {"type": "text", "text": m["content"], "cache_control": {"type": "ephemeral"}}
                     ]
-                    break
+                    breakpoints += 1
+                    marked_turns += 1
 
         body: dict[str, Any] = {
             "model": self.model,
@@ -233,12 +363,14 @@ class ProxyLLM:
             "tools": tools_payload,
             "usage": {"include": True},
         }
+        if tool_choice == "none" and tools_payload:
+            body["tool_choice"] = "none"
         if self.max_tokens is not None:
             body["max_tokens"] = self.max_tokens
-        if self.effort == "off":
+        if effort == "off":
             body["reasoning"] = {"enabled": False}
-        elif self.effort is not None:
-            body["reasoning"] = {"effort": self.effort}
+        elif effort is not None:
+            body["reasoning"] = {"effort": effort}
 
         raw = await asyncio.to_thread(
             self._post,
@@ -288,7 +420,13 @@ class ProxyLLM:
             "api_error": api_error,
         }
 
-    async def _complete_anthropic(self, history: list[dict[str, Any]]) -> dict[str, Any]:
+    async def _complete_anthropic(
+        self,
+        history: list[dict[str, Any]],
+        *,
+        tool_choice: str | None = None,
+        effort: str | None = None,
+    ) -> dict[str, Any]:
         sys_parts: list[str] = []
         anth_msgs: list[dict[str, Any]] = []
         for item in history:
@@ -328,23 +466,32 @@ class ProxyLLM:
 
         default_max = 16384 if self.provider == "tinker" else 32768
         sys_text = "\n\n".join(sys_parts)
-        tools_payload = [
-            {"name": t["name"], "description": t["description"], "input_schema": t["parameters"]}
-            for t in self.tools
-        ]
+        tools_payload = (
+            []
+            if (tool_choice == "none" and self.provider == "tinker")
+            else [{"name": t["name"], "description": t["description"], "input_schema": t["parameters"]} for t in self.tools]
+        )
         system_field: Any = sys_text
         if self.provider == "anthropic":
             ephemeral = {"type": "ephemeral"}
+            breakpoints = 0
             if sys_text:
                 system_field = [{"type": "text", "text": sys_text, "cache_control": ephemeral}]
+                breakpoints += 1
             if tools_payload:
                 tools_payload[-1] = {**tools_payload[-1], "cache_control": ephemeral}
-            if anth_msgs and anth_msgs[-1].get("role") == "user":
-                content = anth_msgs[-1]["content"]
-                if isinstance(content, str) and content:
-                    anth_msgs[-1] = {"role": "user", "content": [{"type": "text", "text": content, "cache_control": ephemeral}]}
-                elif isinstance(content, list) and content:
-                    anth_msgs[-1] = {"role": "user", "content": [*content[:-1], {**content[-1], "cache_control": ephemeral}]}
+                breakpoints += 1
+            marked_users = 0
+            for idx in range(len(anth_msgs) - 1, -1, -1):
+                if breakpoints >= 4 or marked_users >= 2:
+                    break
+                if anth_msgs[idx].get("role") != "user":
+                    continue
+                marked = _mark_anthropic_user_cache(anth_msgs[idx], ephemeral)
+                if marked is not None:
+                    anth_msgs[idx] = marked
+                    breakpoints += 1
+                    marked_users += 1
 
         body: dict[str, Any] = {
             "model": self.model,
@@ -353,10 +500,12 @@ class ProxyLLM:
             "messages": anth_msgs,
             "tools": tools_payload,
         }
-        if self.effort == "off":
+        if tool_choice == "none" and tools_payload:
+            body["tool_choice"] = {"type": "none"}
+        if effort == "off":
             body["thinking"] = {"type": "disabled"}
-        elif self.effort is not None:
-            mapped_effort = "low" if self.effort == "minimal" else self.effort
+        elif effort is not None:
+            mapped_effort = "low" if effort == "minimal" else effort
             body["thinking"] = {"type": "adaptive"}
             body["output_config"] = {"effort": mapped_effort}
 
@@ -411,7 +560,13 @@ class ProxyLLM:
             "api_error": api_error,
         }
 
-    async def _complete_openai_responses(self, history: list[dict[str, Any]]) -> dict[str, Any]:
+    async def _complete_openai_responses(
+        self,
+        history: list[dict[str, Any]],
+        *,
+        tool_choice: str | None = None,
+        effort: str | None = None,
+    ) -> dict[str, Any]:
         sys_parts: list[str] = []
         inp: list[dict[str, Any]] = []
         for item in history:
@@ -440,23 +595,28 @@ class ProxyLLM:
                 for r in item["results"]:
                     inp.append({"type": "function_call_output", "call_id": r["id"], "output": r["content"]})
 
+        tools_payload = [
+            {"type": "function", "name": t["name"], "description": t["description"], "parameters": t["parameters"]}
+            for t in self.tools
+        ]
         body: dict[str, Any] = {
             "model": self.model,
             "instructions": "\n\n".join(sys_parts),
             "input": inp,
-            "tools": [
-                {"type": "function", "name": t["name"], "description": t["description"], "parameters": t["parameters"]}
-                for t in self.tools
-            ],
+            "tools": tools_payload,
         }
+        if tool_choice == "none" and tools_payload:
+            body["tool_choice"] = "none"
+        if self.prompt_cache_key:
+            body["prompt_cache_key"] = self.session_id
         if self.encrypted_reasoning:
             body["include"] = ["reasoning.encrypted_content"]
         if self.max_tokens is not None:
             body["max_output_tokens"] = self.max_tokens
-        if self.effort == "off":
+        if effort == "off":
             body["reasoning"] = {"effort": "none"}
-        elif self.effort is not None:
-            body["reasoning"] = {"effort": self.effort}
+        elif effort is not None:
+            body["reasoning"] = {"effort": effort}
 
         raw = await asyncio.to_thread(
             self._post,
@@ -515,9 +675,16 @@ class ProxyLLM:
             "api_error": api_error,
         }
 
-    async def _complete_google(self, history: list[dict[str, Any]]) -> dict[str, Any]:
+    async def _complete_google(
+        self,
+        history: list[dict[str, Any]],
+        *,
+        tool_choice: str | None = None,
+        effort: str | None = None,
+    ) -> dict[str, Any]:
         sys_parts: list[str] = []
         contents: list[dict[str, Any]] = []
+        provider_fc_ids: set[str] = set()
         for item in history:
             role = item["role"]
             if role == "system":
@@ -528,35 +695,42 @@ class ProxyLLM:
                 raw_parts = item.get("google_parts")
                 if isinstance(raw_parts, list) and raw_parts:
                     parts = list(raw_parts)
+                    for p in parts:
+                        fc = p.get("functionCall") if isinstance(p, dict) else None
+                        if isinstance(fc, dict) and isinstance(fc.get("id"), str) and fc["id"]:
+                            provider_fc_ids.add(fc["id"])
                 else:
                     parts = []
                     if item.get("text"):
                         parts.append({"text": item["text"]})
                     for tc in item.get("tool_calls") or []:
-                        parts.append({"functionCall": {"name": tc["name"], "args": tc["arguments"]}})
+                        fc_obj: dict[str, Any] = {"name": tc["name"], "args": tc["arguments"]}
+                        pid = tc.get("provider_id")
+                        if isinstance(pid, str) and pid:
+                            fc_obj["id"] = pid
+                            provider_fc_ids.add(pid)
+                        parts.append({"functionCall": fc_obj})
                 if parts:
                     contents.append({"role": "model", "parts": parts})
             elif role == "tool_results":
-                contents.append(
-                    {
-                        "role": "user",
-                        "parts": [
-                            {"functionResponse": {"name": r["name"], "response": {"output": r["content"]}}}
-                            for r in item["results"]
-                        ],
-                    }
-                )
+                resp_parts = []
+                for r in item["results"]:
+                    fr: dict[str, Any] = {"name": r["name"], "response": {"output": r["content"]}}
+                    if r.get("id") in provider_fc_ids:
+                        fr["id"] = r["id"]
+                    resp_parts.append({"functionResponse": fr})
+                contents.append({"role": "user", "parts": resp_parts})
         contents = _merge_user_turns(contents, "parts")
 
         gen_cfg: dict[str, Any] = {}
         if self.max_tokens is not None:
             gen_cfg["maxOutputTokens"] = self.max_tokens
-        if self.effort == "off":
+        if effort == "off":
             gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
-        elif self.effort is not None:
+        elif effort is not None:
             gen_cfg["thinkingConfig"] = {
                 "includeThoughts": True,
-                "thinkingLevel": _GOOGLE_THINKING_LEVELS.get(self.effort, "HIGH"),
+                "thinkingLevel": _GOOGLE_THINKING_LEVELS.get(effort, "HIGH"),
             }
 
         body: dict[str, Any] = {
@@ -564,6 +738,8 @@ class ProxyLLM:
             "contents": contents,
             "tools": [{"functionDeclarations": self.tools}],
         }
+        if tool_choice == "none" and self.tools:
+            body["toolConfig"] = {"functionCallingConfig": {"mode": "NONE"}}
         if gen_cfg:
             body["generationConfig"] = gen_cfg
 
@@ -596,13 +772,16 @@ class ProxyLLM:
                 texts.append(p["text"])
             elif p.get("functionCall"):
                 fc = p["functionCall"]
-                calls.append(
-                    {
-                        "id": f"gc_{uuid.uuid4().hex[:8]}",
-                        "name": fc.get("name") or "",
-                        "arguments": parse_tool_args(fc.get("args")),
-                    }
-                )
+                provider_id = fc.get("id")
+                has_provider_id = isinstance(provider_id, str) and bool(provider_id)
+                call_entry: dict[str, Any] = {
+                    "id": provider_id if has_provider_id else f"gc_{uuid.uuid4().hex[:8]}",
+                    "name": fc.get("name") or "",
+                    "arguments": parse_tool_args(fc.get("args")),
+                }
+                if has_provider_id:
+                    call_entry["provider_id"] = provider_id
+                calls.append(call_entry)
         u = raw.get("usageMetadata") or {}
         cached = int(u.get("cachedContentTokenCount") or 0)
         p_tok = int(u.get("promptTokenCount") or 0)

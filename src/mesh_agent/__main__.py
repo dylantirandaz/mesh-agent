@@ -8,7 +8,7 @@ import signal
 import sys
 
 from . import __version__
-from .agent import MeshAgent, write_ndjson
+from .agent import MeshAgent, default_compact_threshold, write_ndjson
 from .llm import ProxyLLM
 from .tools import MESH_TOOL_DEFS
 
@@ -33,15 +33,20 @@ async def amain(argv: list[str] | None = None) -> int:
     llm = ProxyLLM(cfg, tools=MESH_TOOL_DEFS)
     prompt = "" if sys.stdin.isatty() else sys.stdin.read()
     output_cap = int(cfg.get("outputCap") or 16384)
-    default_compact = 50_000 if str(cfg.get("provider") or "") == "tinker" else 180_000
+    default_compact = default_compact_threshold(str(cfg.get("provider") or ""), str(cfg.get("model") or ""))
     compact_threshold_tok = int(cfg.get("compactThresholdTok") or default_compact)
     session_dir = Path(args.session_dir) if args.session_dir else None
 
     stop_event = asyncio.Event()
+
+    def _on_stop() -> None:
+        stop_event.set()
+        llm.cancel()
+
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGINT, signal.SIGTERM):
         try:
-            loop.add_signal_handler(sig, stop_event.set)
+            loop.add_signal_handler(sig, _on_stop)
         except NotImplementedError:
             pass
 
