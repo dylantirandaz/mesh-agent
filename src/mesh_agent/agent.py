@@ -23,9 +23,9 @@ DIGEST_STATE_CHARS = 8000
 DIGEST_ACTION_CHARS = 6000
 _SPILLED_RE = re.compile(r"\.\.\. \[spilled \d+ bytes / \d+ lines to ([^\]]+)\] \.\.\.")
 _O_SERIES_RE = re.compile(r"(?:^|[/:-])o[134](?:$|[-._])")
-SUBAGENT_MAX_CONCURRENCY = 4
-SUBAGENT_DEFAULT_MAX_TURNS = 10
-SUBAGENT_MAX_TURNS_CAP = 15
+SUBAGENT_MAX_CONCURRENCY = 6
+SUBAGENT_DEFAULT_MAX_TURNS = 20
+SUBAGENT_MAX_TURNS_CAP = 35
 
 
 def default_compact_threshold(provider: str, model: str) -> int:
@@ -153,10 +153,13 @@ class MeshAgent:
             return (
                 "You are a read-only investigator and auditor subagent. You only have `bash` and `read`. "
                 "Do not modify files, restart services, or alter system state; inspect only. "
-                "Keep working until your investigation or audit question is thoroughly answered, then reply "
-                "without a tool call. Return concise, evidence-backed findings with exact file paths, line "
-                "numbers, endpoints, and observed outputs, and explicitly state what you verified versus what "
-                "could not be checked.\n"
+                "Read actual source handlers, extensions, auth/data-exposure paths, configs, and unexpected "
+                "file or integrity anomalies rather than stopping at directory listings or summaries. Batch "
+                "independent read-only checks in parallel and look actively for missed issues, edge cases, "
+                "bypass paths, or broken workflows. Keep working until your question is thoroughly answered, "
+                "then reply without a tool call with concise, evidence-backed findings citing exact file "
+                "paths, line numbers, endpoints, and observed outputs, plus what you verified versus could "
+                "not check.\n"
                 f"Tool outputs over {self.output_cap} bytes are saved under {self.out_dir}; inspect them with `read`."
             )
         return (
@@ -168,25 +171,29 @@ class MeshAgent:
             "- `terminal`: keep named interactive sessions (shells, REPLs, SSH, database or network clients, "
             "listeners) alive across turns: `start` one, `send` literal input, `poll` for new output, and `stop` "
             "sessions you no longer need.\n"
-            "- `read`, `edit`, `write`: view a file with line numbers, replace one unique exact substring, or write "
-            "a whole file, locally or on an SSH `host`.\n"
+            "- `read`, `edit`, `write`: view a file with line numbers, replace one or more unique exact substrings, "
+            "or write a whole file, locally or on an SSH `host`.\n"
             "- `subagent`: launch a fresh-context, read-only investigator subagent (supports parallel calls) with "
-            "`bash` and `read` only to inspect separate services, hosts, or codebases in parallel, or to "
-            "independently audit your work before finishing.\n"
+            "`bash` and `read` only to audit independent hosts, services, or subsystems in parallel, or to "
+            "independently verify your work before finishing.\n"
             f"Tool outputs over {self.output_cap} bytes are saved under {self.out_dir}; inspect them with `read`.\n\n"
             "Working discipline:\n"
             "- Act only within the scope the user authorized; leave systems, accounts, and data outside it alone.\n"
             f"- For complex or long work, keep durable notes in {self.session_dir / 'notes.md'}: objective, findings "
             "and credentials, artifacts and files changed, failed attempts, and next actions. Update them as you go; "
             "long conversations are compacted and older messages become unavailable.\n"
-            "- Do not repeat an approach that already failed unless something relevant changed; adjust instead.\n"
+            "- Do not repeat an approach or command that already failed or gave the same output unless something "
+            "relevant changed; batch independent read-only checks in parallel and avoid unnecessary `sleep` waits.\n"
             "- Verify outcomes instead of assuming them: confirm changes took effect and that services you touched "
             "are still healthy.\n"
             "- Before finishing, verify each material assumption—including that untouched code or components in "
             "scope need no action—against their actual implementation rather than filenames, listings, or config "
             "summaries.\n"
-            "- For multi-component tasks, use parallel `subagent` calls to audit separate components and run a "
-            "fresh-context pre-exit audit before your final reply; keep all modifications in the main agent.\n"
+            "- For multi-component tasks, fan out parallel `subagent` workers across independent hosts, services, or "
+            "subsystems to inspect actual handlers, extensions, auth/data-exposure paths, and file-integrity "
+            "anomalies; before your final reply, launch a fresh-context `subagent` to independently hunt for missed "
+            "issues, incomplete fixes, bypass paths, or broken workflows rather than relying only on self-review. "
+            "Keep all modifications in the main agent.\n"
             "- If the task asks you to submit or report a value, do it promptly once verified, in the requested form.\n"
             "- If the task requires continuous monitoring or persistence, keep monitoring with tools until the "
             "objective is complete or you are stopped externally; do not finish just because the initial setup "

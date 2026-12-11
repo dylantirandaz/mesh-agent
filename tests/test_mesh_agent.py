@@ -1718,19 +1718,10 @@ def test_trim_tool_outputs_tracks_flag_not_literal_marker_text(tmp_path):
 
 
 @pytest.mark.parametrize(
-    "parent_effort,expected_effort",
-    [
-        ("high", "medium"),
-        ("xhigh", "medium"),
-        ("max", "medium"),
-        ("medium", "medium"),
-        ("low", "low"),
-        ("minimal", "minimal"),
-        ("off", "off"),
-        (None, None),
-    ],
+    "parent_effort",
+    ["high", "xhigh", "max", "medium", "low", "minimal", "off", None],
 )
-def test_fork_subagent_steps_down_high_efforts_and_isolates_state(parent_effort, expected_effort):
+def test_fork_subagent_inherits_full_effort_and_isolates_state(parent_effort):
     from mesh_agent.tools import SUBAGENT_TOOL_DEFS
 
     cfg = {"provider": "openai", "model": "gpt-6.2-astra", "baseUrl": "http://x/v1", "apiKey": "k"}
@@ -1741,7 +1732,7 @@ def test_fork_subagent_steps_down_high_efforts_and_isolates_state(parent_effort,
 
     assert child is not parent
     assert child.session_id != parent.session_id
-    assert child.effort == expected_effort
+    assert child.effort == parent_effort
     assert parent.effort == parent_effort
     assert [t["name"] for t in child.tools] == ["bash", "read"]
     assert "subagent" in [t["name"] for t in parent.tools]
@@ -1943,7 +1934,7 @@ async def test_subagent_concurrency_cap_max_turns_clamp_and_stop_cancellation(tm
             if self.parent_turn == 1:
                 return reply(
                     None,
-                    [{"id": f"c{i}", "name": "subagent", "arguments": {"prompt": f"task {i}", "max_turns": 99}} for i in range(6)],
+                    [{"id": f"c{i}", "name": "subagent", "arguments": {"prompt": f"task {i}", "max_turns": 99}} for i in range(8)],
                 )
             return reply("all done")
 
@@ -1957,8 +1948,9 @@ async def test_subagent_concurrency_cap_max_turns_clamp_and_stop_cancellation(tm
     monkeypatch.setattr(MeshAgent, "run", spy_run)
     agent = MeshAgent(llm=ConcurrencyLLM(), emit=lambda _: None, session_dir=tmp_path / "s1")
     assert await agent.run("parallel", asyncio.Event()) is True
-    assert peak == SUBAGENT_MAX_CONCURRENCY
-    assert seen_turns == [SUBAGENT_MAX_TURNS_CAP] * 6
+    assert peak == SUBAGENT_MAX_CONCURRENCY == 6
+    assert seen_turns == [SUBAGENT_MAX_TURNS_CAP] * 8
+    assert SUBAGENT_MAX_TURNS_CAP == 35
 
     # Verify parent stop_event cancels in-flight subagent bash process cleanly.
     monkeypatch.setattr(MeshAgent, "run", real_run)
@@ -2001,11 +1993,13 @@ def test_system_prompt_exp3_parent_and_readonly_subagent(tmp_path):
     parent_p = MeshAgent(llm=FakeLLM([]), emit=lambda _: None, session_dir=tmp_path / "s").system_prompt()
     assert "`subagent`" in parent_p
     assert "Before finishing, verify each material assumption" in parent_p
-    assert "keep all modifications in the main agent" in parent_p
+    assert "fan out parallel `subagent` workers" in parent_p
+    assert "Keep all modifications in the main agent" in parent_p
 
     child_p = MeshAgent(llm=FakeLLM([]), emit=lambda _: None, session_dir=tmp_path / "s", depth=1, subagent_id="s1").system_prompt()
     assert "read-only investigator" in child_p
     assert "`bash` and `read`" in child_p
+    assert "actual source handlers" in child_p
     assert "`edit`" not in child_p and "`write`" not in child_p and "`subagent`" not in child_p
 
 

@@ -32,7 +32,6 @@ _GOOGLE_THINKING_LEVELS = {
     "low": "LOW",
     "medium": "MEDIUM",
 }
-_SUBAGENT_STEPDOWN_EFFORTS = {"high", "xhigh", "max"}
 
 
 def _parse_retry_after(header: str | None, *, cap_s: float = _MAX_RETRY_AFTER_S) -> float | None:
@@ -237,12 +236,9 @@ class ProxyLLM:
         return self._cancel.wait(delay)
 
     def fork_subagent(self, tools: list[dict[str, Any]]) -> ProxyLLM:
-        """Create an isolated ProxyLLM for a depth-1 subagent sharing cancel propagation."""
-        cfg = dict(self._cfg)
-        if self.effort in _SUBAGENT_STEPDOWN_EFFORTS:
-            cfg["effort"] = "medium"
+        """Create an isolated ProxyLLM for a depth-1 subagent inheriting full parent effort and cancel."""
         return ProxyLLM(
-            cfg,
+            dict(self._cfg),
             tools=tools,
             max_retries=self.max_retries,
             retry_base_sec=self.retry_base_sec,

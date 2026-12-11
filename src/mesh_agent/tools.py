@@ -137,7 +137,7 @@ MESH_TOOL_DEFS: list[dict[str, Any]] = [
                 },
                 "max_turns": {
                     "type": "integer",
-                    "description": "Maximum turns for the subagent (default 10, max 15).",
+                    "description": "Maximum turns for the subagent (default 20, max 35).",
                 },
             },
             "required": ["prompt"],
