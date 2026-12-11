@@ -347,15 +347,22 @@ class ProxyLLM:
                 ]
                 breakpoints += 1
             marked_turns = 0
+            need_assistant = False
             for m in reversed(msgs):
                 if breakpoints >= 4 or marked_turns >= 2:
                     break
-                if m.get("role") in ("user", "tool") and isinstance(m.get("content"), str) and m["content"]:
+                role = m.get("role")
+                if need_assistant:
+                    if role == "assistant":
+                        need_assistant = False
+                    continue
+                if role in ("user", "tool") and isinstance(m.get("content"), str) and m["content"]:
                     m["content"] = [
                         {"type": "text", "text": m["content"], "cache_control": {"type": "ephemeral"}}
                     ]
                     breakpoints += 1
                     marked_turns += 1
+                    need_assistant = True
 
         body: dict[str, Any] = {
             "model": self.model,

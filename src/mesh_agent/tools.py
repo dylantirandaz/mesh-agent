@@ -325,8 +325,15 @@ class ToolExecutor:
         self._starting_terminals: set[str] = set()
         self._file_locks: dict[tuple[str, str], asyncio.Lock] = {}
 
-    def _path_lock(self, path_str: str, host: str | None) -> asyncio.Lock:
-        norm_host = host.strip() if host and str(host).strip() else ""
+    @staticmethod
+    def _normalize_host(host: Any) -> str | None:
+        if host is None:
+            return None
+        val = str(host).strip()
+        return val or None
+
+    def _path_lock(self, path_str: str, host: Any) -> asyncio.Lock:
+        norm_host = self._normalize_host(host) or ""
         norm_path = os.path.realpath(path_str) if not norm_host else posixpath.normpath(path_str)
         key = (norm_host, norm_path)
         lock = self._file_locks.get(key)
@@ -494,7 +501,7 @@ class ToolExecutor:
             return "error: empty path", True
         off = max(1, int(offset or 1))
         lim = max(1, min(500, int(limit or 200)))
-        target = host.strip() if host and str(host).strip() else None
+        target = self._normalize_host(host)
         if target is None:
             p = Path(path_str)
             if not p.is_file():
@@ -580,7 +587,7 @@ class ToolExecutor:
             return "error: empty path", True
         if not hunks:
             return "error: old_text must be non-empty", True
-        target = host.strip() if host and str(host).strip() else None
+        target = self._normalize_host(host)
 
         if target is None:
             p = Path(path_str)
@@ -641,7 +648,7 @@ class ToolExecutor:
     def _exec_write_sync(self, path_str: str, content: str, host: str | None) -> tuple[str, bool]:
         if not path_str.strip():
             return "error: empty path", True
-        target = host.strip() if host and str(host).strip() else None
+        target = self._normalize_host(host)
         out_bytes = content.encode("utf-8")
         label = path_str if target is None else f"{target}:{path_str}"
         err_msg = self._write_bytes(path_str, out_bytes, target)

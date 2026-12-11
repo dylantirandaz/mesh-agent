@@ -22,7 +22,6 @@ MASK_MIN_SAVED_CHARS = 24_000  # minimum stale tool-output reduction before batc
 DIGEST_STATE_CHARS = 8000
 DIGEST_ACTION_CHARS = 6000
 _SPILLED_RE = re.compile(r"\.\.\. \[spilled \d+ bytes / \d+ lines to ([^\]]+)\] \.\.\.")
-_COMPACTED_RE = re.compile(r"\.\.\. \[compacted \d+ chars; full text in [^\]]+\] \.\.\.")
 _O_SERIES_RE = re.compile(r"(?:^|[/:-])o[134](?:$|[-._])")
 
 
@@ -195,7 +194,7 @@ class MeshAgent:
             results = []
             for r in item.get("results") or []:
                 c = str(r.get("content") or "")
-                if len(c) > TRIM_OVER and not _COMPACTED_RE.search(c):
+                if len(c) > TRIM_OVER and not r.get("_compacted"):
                     cid = str(r.get("id") or "")
                     spilled = _SPILLED_RE.search(c)
                     ref_str = ""
@@ -214,7 +213,7 @@ class MeshAgent:
                         ref_str = str(ref)
                     c = c[:400] + f"\n... [compacted {len(c)} chars; full text in {ref_str}] ...\n" + c[-300:]
                     entries.append({"tool_call_id": cid, "content": c})
-                    r = {**r, "content": c}
+                    r = {**r, "content": c, "_compacted": True}
                 results.append(r)
             out.append({**item, "results": results})
         return out, entries

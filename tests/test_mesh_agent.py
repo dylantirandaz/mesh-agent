@@ -1665,3 +1665,50 @@ def test_terminal_echo_only_helper():
     assert _is_echo_only(bytearray(b"ls -l"), "ls -la\n") is True
     assert _is_echo_only(bytearray(b"ls -la\r\ntotal 0\r\n"), "ls -la\n") is False
     assert _is_echo_only(bytearray(b"partial"), "") is False
+
+
+async def test_openrouter_cache_breakpoints_span_turns_across_parallel_tool_results(monkeypatch):
+    sent = []
+    monkeypatch.setattr(
+        ProxyLLM,
+        "_post",
+        lambda self, u, h, b: sent.append(b) or {"choices": [{"finish_reason": "stop", "message": {"content": "ok"}}]},
+    )
+    history = [
+        {"role": "system", "text": "sys"},
+        {"role": "user", "text": "task"},
+        {"role": "assistant", "text": "", "tool_calls": [
+            {"id": "t1a", "name": "bash", "arguments": {"command": "a"}},
+            {"id": "t1b", "name": "bash", "arguments": {"command": "b"}},
+        ]},
+        {"role": "tool_results", "results": [
+            {"id": "t1a", "name": "bash", "content": "r1a", "is_error": False},
+            {"id": "t1b", "name": "bash", "content": "r1b", "is_error": False},
+        ]},
+        {"role": "assistant", "text": "", "tool_calls": [
+            {"id": "t2a", "name": "bash", "arguments": {"command": "c"}},
+            {"id": "t2b", "name": "bash", "arguments": {"command": "d"}},
+        ]},
+        {"role": "tool_results", "results": [
+            {"id": "t2a", "name": "bash", "content": "r2a", "is_error": False},
+            {"id": "t2b", "name": "bash", "content": "r2b", "is_error": False},
+        ]},
+    ]
+    orr = ProxyLLM({"provider": "openrouter", "model": "anthropic/claude-sonnet", "baseUrl": "http://x/v1", "apiKey": "k"}, tools=MESH_TOOL_DEFS)
+    await orr.complete(history)
+    msgs = sent[0]["messages"]
+    marked_ids = [m.get("tool_call_id") for m in msgs if isinstance(m.get("content"), list) and m.get("role") == "tool"]
+    assert marked_ids == ["t1b", "t2b"]
+
+
+def test_trim_tool_outputs_tracks_flag_not_literal_marker_text(tmp_path):
+    agent = MeshAgent(llm=FakeLLM([]), emit=lambda _: None, session_dir=tmp_path / "sessions")
+    literal_log = "prefix " + ("... [compacted 9999 chars; full text in /tmp/fake.txt] ... " * 100)
+    items = [{"role": "tool_results", "results": [{"id": "c1", "name": "read", "content": literal_log, "is_error": False}]}]
+    trimmed, entries = agent._trim_tool_outputs(items)
+    assert len(entries) == 1
+    assert trimmed[0]["results"][0]["_compacted"] is True
+    # Running again skips results marked _compacted=True.
+    trimmed2, entries2 = agent._trim_tool_outputs(trimmed)
+    assert entries2 == []
+    assert trimmed2 == trimmed
