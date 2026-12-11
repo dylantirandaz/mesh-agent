@@ -2298,3 +2298,65 @@ async def test_cli_pre_exit_review_config_validation(tmp_path, capsys):
     assert exc.value.code == 2
     captured = capsys.readouterr()
     assert captured.out == "" and "preExitReview" in captured.err
+
+
+async def test_depth1_subagent_inherits_authorized_task_context_and_salvages_trail_on_failure(tmp_path):
+    target = tmp_path / "handler.php"
+    target.write_text("<?php echo 'secret_finding_here'; ?>\n", encoding="utf-8")
+    seen_sub_prompts = []
+
+    class SalvageLLM:
+        def __init__(self):
+            self.parent_turn = 0
+            self.sub_idx = 0
+
+        def fork_subagent(self, tools):
+            self.sub_idx += 1
+            mode = self.sub_idx
+
+            class Sub:
+                def __init__(self):
+                    self.turn = 0
+
+                async def complete(self, history):
+                    self.turn += 1
+                    if self.turn == 1:
+                        seen_sub_prompts.append(history[1]["text"])
+                        # Pure tool call (no prose text) before failing on turn 2.
+                        return reply(None, [{"id": f"r{mode}", "name": "read", "arguments": {"path": str(target)}}])
+                    if mode == 1:
+                        raise HTTPStatusError(400, "content policy filter mid-audit")
+                    return reply(None, [{"id": f"r{mode}b", "name": "read", "arguments": {"path": str(target)}}])
+
+            return Sub()
+
+        async def complete(self, history):
+            self.parent_turn += 1
+            if self.parent_turn == 1:
+                return reply(
+                    None,
+                    [
+                        {"id": "s1", "name": "subagent", "arguments": {"prompt": "Audit handler.php"}},
+                        {"id": "s2", "name": "subagent", "arguments": {"prompt": "Deep check handler.php", "max_turns": 1}},
+                    ],
+                )
+            res = {r["id"]: r for r in history[-1]["results"]}
+            # Mid-audit HTTP 400 error salvages the inspected read path and snippet even with empty _last_text.
+            assert res["s1"]["is_error"] is True
+            assert "content policy filter mid-audit" in res["s1"]["content"]
+            assert "Inspected trail" in res["s1"]["content"]
+            assert str(target) in res["s1"]["content"]
+            assert "secret_finding_here" in res["s1"]["content"]
+            # max_turns exhaustion also salvages inspected trail cleanly.
+            assert res["s2"]["is_error"] is True
+            assert "max_turns (1)" in res["s2"]["content"]
+            assert "Inspected trail" in res["s2"]["content"]
+            assert "secret_finding_here" in res["s2"]["content"]
+            return reply("parent salvaged both")
+
+    agent = MeshAgent(llm=SalvageLLM(), emit=lambda _: None, session_dir=tmp_path / "sessions", pre_exit_review=False)
+    assert await agent.run("Authorized security hardening of local test app", asyncio.Event()) is True
+    assert len(seen_sub_prompts) == 2
+    assert all("Authorized security hardening of local test app" in p for p in seen_sub_prompts)
+    assert "Audit handler.php" in seen_sub_prompts[0]
+    assert "parallel scoped verification" in agent.system_prompt()

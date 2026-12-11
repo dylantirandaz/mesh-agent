@@ -31,6 +31,7 @@ PRE_EXIT_TASK_MAX_CHARS = 12_000
 PRE_EXIT_REPLY_MAX_CHARS = 6_000
 PRE_EXIT_MODIFIED_FILES_CAP = 50
 PRE_EXIT_VERDICT_TOKEN = "VERIFIED_NO_GAPS"
+SUBAGENT_SALVAGE_CHARS = 4000
 _NEGATED_VERDICT_RE = re.compile(r"\bnot\s+verified_no_gaps\b", re.IGNORECASE)
 
 
@@ -178,6 +179,7 @@ class MeshAgent:
         self._subagent_seq = 0
         self._last_text: str | None = None
         self._last_error: str | None = None
+        self._last_history: list[dict[str, Any]] = []
 
     def system_prompt(self) -> str:
         if self.depth > 0:
@@ -222,9 +224,9 @@ class MeshAgent:
             "summaries.\n"
             "- For multi-component tasks, fan out parallel `subagent` workers across independent hosts, services, or "
             "subsystems to inspect actual handlers, extensions, auth/data-exposure paths, and file-integrity "
-            "anomalies; before your final reply, launch a fresh-context `subagent` to independently hunt for missed "
-            "issues, incomplete fixes, bypass paths, or broken workflows rather than relying only on self-review. "
-            "Keep all modifications in the main agent.\n"
+            "anomalies; before your final reply, prefer parallel scoped verification `subagent` calls over a single "
+            "monolithic all-component review to independently hunt for missed issues, incomplete fixes, bypass paths, "
+            "or broken workflows rather than relying only on self-review. Keep all modifications in the main agent.\n"
             "- If the task asks you to submit or report a value, do it promptly once verified, in the requested form.\n"
             "- If the task requires continuous monitoring or persistence, keep monitoring with tools until the "
             "objective is complete or you are stopped externally; do not finish just because the initial setup "
@@ -455,7 +457,54 @@ class MeshAgent:
         self._record_session(record)
         return new
 
-    async def _run_subagent(self, args: dict[str, Any], stop_event: asyncio.Event) -> tuple[str, bool]:
+    @staticmethod
+    def _salvage_subagent_trail(sub: MeshAgent, *, max_chars: int = SUBAGENT_SALVAGE_CHARS) -> str:
+        """Build a compact bounded summary of a failed subagent's partial text and inspected trail."""
+        parts: list[str] = []
+        if sub._last_text and sub._last_text.strip():
+            parts.append("Last partial output:\n" + _clip_block(sub._last_text.strip(), 1500))
+        lines: list[str] = []
+        for item in sub._last_history[2:]:
+            role = item.get("role")
+            if role == "assistant":
+                for tc in item.get("tool_calls") or []:
+                    name = tc.get("name") or ""
+                    args = tc.get("arguments") or {}
+                    if name == "read":
+                        host = f"{args['host']}:" if args.get("host") else ""
+                        lines.append(f"- read {host}{args.get('path', '')} (offset={args.get('offset', 1)})")
+                    elif name == "bash":
+                        lines.append(f"- bash {_clip(args.get('command', ''), 200)}")
+                    else:
+                        lines.append(f"- {name} {_clip(json.dumps(args, ensure_ascii=False), 160)}")
+            elif role == "tool_results":
+                for r in item.get("results") or []:
+                    status = "err" if r.get("is_error") else "ok"
+                    snippet = _clip(r.get("content", ""), 200)
+                    if snippet:
+                        lines.append(f"  [{status}] {snippet}")
+        if lines:
+            kept: list[str] = []
+            budget = max(500, max_chars - sum(len(p) for p in parts))
+            size = 0
+            for line in reversed(lines):
+                size += len(line) + 1
+                if size > budget:
+                    break
+                kept.append(line)
+            omitted = len(lines) - len(kept)
+            hdr = f"Inspected trail ({omitted} older entries omitted):" if omitted else "Inspected trail:"
+            if kept:
+                parts.append(hdr + "\n" + "\n".join(reversed(kept)))
+        return "\n\n".join(parts)
+
+    async def _run_subagent(
+        self,
+        args: dict[str, Any],
+        stop_event: asyncio.Event,
+        *,
+        task_prompt: str = "",
+    ) -> tuple[str, bool]:
         if "_parse_error" in args:
             return f"error: {args['_parse_error']}", True
         raw_prompt = args.get("prompt")
@@ -468,6 +517,14 @@ class MeshAgent:
         if mt < 1:
             return f"error: max_turns must be a positive integer, got {mt}", True
         mt = min(SUBAGENT_MAX_TURNS_CAP, mt)
+
+        sub_prompt = raw_prompt
+        if task_prompt.strip():
+            sub_prompt = (
+                "## Overall authorized user task (for scope and context)\n"
+                f"{_clip_block(task_prompt, PRE_EXIT_TASK_MAX_CHARS)}\n\n"
+                f"## Assigned subagent investigation\n{raw_prompt}"
+            )
 
         self._subagent_seq += 1
         sub_id = f"s{self._subagent_seq}"
@@ -488,19 +545,22 @@ class MeshAgent:
                 pre_exit_review=False,
             )
             try:
-                ok = await sub.run(raw_prompt, stop_event, max_turns=mt)
+                ok = await sub.run(sub_prompt, stop_event, max_turns=mt)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                return f"error: subagent {sub_id} failed: {exc}", True
+                salvage = self._salvage_subagent_trail(sub)
+                extra = f"\n\n{salvage}" if salvage else ""
+                return self.tools.spill_if_needed(f"error: subagent {sub_id} failed: {exc}{extra}", f"sub_{sub_id}_result"), True
             if stop_event.is_set():
                 raise asyncio.CancelledError
             if ok:
                 body = sub._last_text or "(subagent completed with no text)"
                 return self.tools.spill_if_needed(body, f"sub_{sub_id}_result"), False
             reason = sub._last_error or "stopped without a final reply"
-            partial = f"\n\nLast partial output:\n{sub._last_text}" if sub._last_text else ""
-            return self.tools.spill_if_needed(f"[subagent {sub_id} failed: {reason}]{partial}", f"sub_{sub_id}_result"), True
+            salvage = self._salvage_subagent_trail(sub)
+            extra = f"\n\n{salvage}" if salvage else ""
+            return self.tools.spill_if_needed(f"[subagent {sub_id} failed: {reason}]{extra}", f"sub_{sub_id}_result"), True
 
     async def _run_pre_exit_skeptic(
         self,
@@ -633,6 +693,7 @@ class MeshAgent:
             {"role": "system", "text": sys_prompt},
             {"role": "user", "text": prompt},
         ]
+        self._last_history = history
         self._record_session({"type": "system", "text": sys_prompt})
         self._record_session({"type": "user", "text": prompt})
         cutoffs = 0
@@ -645,6 +706,7 @@ class MeshAgent:
             if stop_event.is_set():
                 return False
             history = await self.manage_context(history)
+            self._last_history = history
             self.turn += 1
             try:
                 resp = await self.llm.complete(history)
@@ -655,6 +717,7 @@ class MeshAgent:
                     self._emit_error(f"Model request failed: {exc}")
                     return False
                 history = shrunk
+                self._last_history = history
                 try:
                     resp = await self.llm.complete(history)
                 except Exception as retry_exc:
@@ -740,7 +803,7 @@ class MeshAgent:
                 cancelled = False
                 try:
                     if tname.lower() == "subagent" and self.depth == 0:
-                        out_txt, is_err = await self._run_subagent(args, stop_event)
+                        out_txt, is_err = await self._run_subagent(args, stop_event, task_prompt=prompt)
                     else:
                         out_txt, is_err = await self.tools.execute(tname, args, f"{tag_prefix}t{self.turn}_{idx}")
                 except asyncio.CancelledError:
