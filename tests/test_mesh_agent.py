@@ -527,7 +527,7 @@ async def test_agent_recovers_from_cutoff_without_running_partial_tool_calls(tmp
         reply("finished"),
     ])
     events = []
-    agent = MeshAgent(llm=llm, emit=events.append, session_dir=tmp_path / "sessions", pre_exit_review=False)
+    agent = MeshAgent(llm=llm, emit=events.append, session_dir=tmp_path / "sessions")
 
     assert await agent.run("task", asyncio.Event()) is True
 
@@ -958,13 +958,7 @@ async def test_compaction_waits_for_new_entries_instead_of_running_every_turn(tm
         for i in range(turns)
     ]
     llm = SummarizingLLM([*responses, reply("done", input_tok=5000)])
-    agent = MeshAgent(
-        llm=llm,
-        emit=lambda _: None,
-        compact_threshold_tok=1000,
-        session_dir=tmp_path / "sessions",
-        pre_exit_review=False,
-    )
+    agent = MeshAgent(llm=llm, emit=lambda _: None, compact_threshold_tok=1000, session_dir=tmp_path / "sessions")
 
     assert await agent.run("original prompt", asyncio.Event()) is True
 
@@ -1024,12 +1018,7 @@ async def test_compaction_rewrites_strip_stale_openai_items(tmp_path, turns, for
 async def test_run_has_no_turn_limit_by_default(tmp_path):
     turns = 205  # beyond the former fixed 200-turn ceiling
     noop = [reply(None, [{"id": f"n{i}", "name": "noop", "arguments": {}}]) for i in range(turns)]
-    agent = MeshAgent(
-        llm=ScriptLLM([*noop, reply("done")]),
-        emit=lambda _: None,
-        session_dir=tmp_path / "sessions",
-        pre_exit_review=False,
-    )
+    agent = MeshAgent(llm=ScriptLLM([*noop, reply("done")]), emit=lambda _: None, session_dir=tmp_path / "sessions")
     assert await agent.run("task", asyncio.Event()) is True
     assert agent.turn == turns + 1
 
@@ -1270,20 +1259,20 @@ def test_zipapp_build_and_cli_version(tmp_path):
     "provider,model,expected",
     [
         ("tinker", "thinkingmachines/Inkling-2-Small", 50_000),
-        ("openrouter", "deepseek/deepseek-v4.1-flash-1017", 100_000),
-        ("openrouter", "vendor/ergo-1.0", 100_000),
-        ("anthropic", "claude-opus-5-5", 145_000),
-        ("openrouter", "anthropic/claude-sonnet-4", 145_000),
-        ("openrouter", "qwen/qwen4-max", 145_000),
-        ("openrouter", "z-ai/glm-5.4", 145_000),
-        ("openai", "o3-mini", 145_000),
+        ("openrouter", "deepseek/deepseek-v4.1-flash-1017", 180_000),
+        ("openrouter", "vendor/ergo-1.0", 180_000),
+        ("anthropic", "claude-opus-5-5", 180_000),
+        ("openrouter", "anthropic/claude-sonnet-4", 180_000),
+        ("openrouter", "qwen/qwen4-max", 180_000),
+        ("openrouter", "z-ai/glm-5.4", 180_000),
+        ("openai", "o3-mini", 180_000),
         ("openai", "gpt-6.2-astra", 180_000),
         ("openrouter", "moonshotai/kimi-k3.1-pro", 180_000),
         ("openrouter", "x-ai/grok-4.7", 180_000),
         ("google", "gemini-3-pro", 180_000),
     ],
 )
-def test_default_compact_threshold_model_aware(provider, model, expected):
+def test_default_compact_threshold_provider_default(provider, model, expected):
     from mesh_agent.agent import default_compact_threshold
 
     assert default_compact_threshold(provider, model) == expected
@@ -2004,8 +1993,12 @@ def test_system_prompt_exp3_parent_and_readonly_subagent(tmp_path):
     parent_p = MeshAgent(llm=FakeLLM([]), emit=lambda _: None, session_dir=tmp_path / "s").system_prompt()
     assert "`subagent`" in parent_p
     assert "Before finishing, verify each material assumption" in parent_p
-    assert "fan out parallel `subagent` workers" in parent_p
+    assert "1 parallel discovery wave of `subagent` workers" in parent_p
+    assert "8-subagent run budget" in parent_p
     assert "Keep all modifications in the main agent" in parent_p
+
+    no_sub_p = MeshAgent(llm=FakeLLM([]), emit=lambda _: None, session_dir=tmp_path / "s0", max_subagents=0).system_prompt()
+    assert "`subagent`" not in no_sub_p
 
     child_p = MeshAgent(llm=FakeLLM([]), emit=lambda _: None, session_dir=tmp_path / "s", depth=1, subagent_id="s1").system_prompt()
     assert "read-only investigator" in child_p
@@ -2026,278 +2019,129 @@ def test_parent_cancel_propagates_to_forked_subagent_llms():
     assert child_after._wait_retry(10.0) is True
 
 
-# ----- Exp 25 (pre-exit-skeptic) tests ------------------------------------------------------
+# ----- v0.9.0-rc1 tests ---------------------------------------------------------------------
 
 
-@pytest.mark.parametrize(
-    "text,expected",
-    [
-        ("VERIFIED_NO_GAPS", True),
-        ("Checked handlers and tests.\n\n**VERIFIED_NO_GAPS**", True),
-        ("Verdict: `VERIFIED_NO_GAPS`.", True),
-        ("NOT VERIFIED_NO_GAPS\nGap in handler.py", False),
-        ("I cannot output VERIFIED_NO_GAPS because auth is broken.", False),
-        ("Found 1 remaining gap in app.py:12.", False),
-        ("", False),
-    ],
-)
-def test_is_verified_no_gaps_verdict_parsing(text, expected):
-    from mesh_agent.agent import _is_verified_no_gaps
-
-    assert _is_verified_no_gaps(text) is expected
+def test_version_is_090_rc1():
+    assert __version__ == "0.9.0-rc1"
 
 
-async def test_pre_exit_skeptic_skipped_under_5_turns_at_max_turns_and_when_disabled(tmp_path):
+async def test_no_pre_exit_skeptic_on_long_run(tmp_path):
     note = tmp_path / "a.txt"
     note.write_text("hi", encoding="utf-8")
 
-    class CountingLLM:
-        def __init__(self, tool_turns):
-            self.tool_turns = tool_turns
+    class LongRunLLM:
+        def __init__(self):
             self.calls = 0
             self.fork_count = 0
 
         def fork_subagent(self, tools):
             self.fork_count += 1
-            return FakeLLM([reply("VERIFIED_NO_GAPS")])
+            return FakeLLM([reply("should not run")])
 
         async def complete(self, history):
             self.calls += 1
-            if self.calls <= self.tool_turns:
+            if self.calls <= 6:
                 return reply(None, [{"id": f"r{self.calls}", "name": "read", "arguments": {"path": str(note)}}])
             return reply("done")
 
-    # 3 tool turns + 1 final = 4 turns (< 5) -> skeptic skipped.
-    llm_short = CountingLLM(3)
-    assert await MeshAgent(llm=llm_short, emit=lambda _: None, session_dir=tmp_path / "s1").run("task", asyncio.Event()) is True
-    assert llm_short.fork_count == 0
-
-    # 4 tool turns + 1 final = 5 turns with max_turns=5 (last turn boundary) -> skeptic skipped, succeeds cleanly.
-    llm_cap = CountingLLM(4)
-    assert await MeshAgent(llm=llm_cap, emit=lambda _: None, session_dir=tmp_path / "s2").run("task", asyncio.Event(), max_turns=5) is True
-    assert llm_cap.fork_count == 0
-
-    # 5 tool turns + 1 final = 6 turns with pre_exit_review=False -> skeptic skipped.
-    llm_off = CountingLLM(5)
-    assert await MeshAgent(llm=llm_off, emit=lambda _: None, session_dir=tmp_path / "s3", pre_exit_review=False).run("task", asyncio.Event()) is True
-    assert llm_off.fork_count == 0
-
-
-async def test_pre_exit_skeptic_verified_no_gaps_exits_cleanly_with_usage_and_spill_tag(tmp_path):
-    big = tmp_path / "big.txt"
-    big.write_text("LINE_DATA\n" * 600, encoding="utf-8")
-    edited = tmp_path / "cfg.py"
-    edited.write_text("DEBUG = True\n", encoding="utf-8")
-    skeptic_prompts = []
-
-    class VerifiedLLM:
-        def __init__(self):
-            self.turn = 0
-            self.sub_calls = 0
-
-        def fork_subagent(self, tools):
-            assert [t["name"] for t in tools] == ["bash", "read"]
-
-            class Skeptic:
-                def __init__(self, outer):
-                    self.outer = outer
-
-                async def complete(self, history):
-                    self.outer.sub_calls += 1
-                    if self.outer.sub_calls == 1:
-                        skeptic_prompts.append(history[1]["text"])
-                        return {
-                            "text": None,
-                            "reasoning": None,
-                            "tool_calls": [{"id": "sk1", "name": "read", "arguments": {"path": str(big), "limit": 500}}],
-                            "usage": {"input": 50, "cacheRead": 0, "output": 10, "cost": {"total": 0.001}},
-                            "stop_reason": "tool_use",
-                            "truncated": False,
-                        }
-                    return {
-                        "text": "Inspected all files.\nVERIFIED_NO_GAPS",
-                        "reasoning": "checked",
-                        "tool_calls": [],
-                        "usage": {"input": 70, "cacheRead": 20, "output": 12, "cost": {"total": 0.002}},
-                        "stop_reason": "end_turn",
-                        "truncated": False,
-                    }
-
-            return Skeptic(self)
-
-        async def complete(self, history):
-            self.turn += 1
-            if self.turn == 1:
-                return {
-                    "text": None,
-                    "reasoning": None,
-                    "tool_calls": [{"id": "e1", "name": "edit", "arguments": {"path": str(edited), "old_text": "True", "new_text": "False"}}],
-                    "usage": {"input": 40, "cacheRead": 0, "output": 8, "cost": {"total": 0.001}},
-                    "stop_reason": "tool_use",
-                    "truncated": False,
-                }
-            if self.turn <= 4:
-                return {
-                    "text": None,
-                    "reasoning": None,
-                    "tool_calls": [{"id": f"r{self.turn}", "name": "read", "arguments": {"path": str(edited)}}],
-                    "usage": {"input": 40, "cacheRead": 0, "output": 8, "cost": {"total": 0.001}},
-                    "stop_reason": "tool_use",
-                    "truncated": False,
-                }
-            return {
-                "text": "Candidate final answer: fixed cfg.py",
-                "reasoning": None,
-                "tool_calls": [],
-                "usage": {"input": 60, "cacheRead": 0, "output": 10, "cost": {"total": 0.001}},
-                "stop_reason": "end_turn",
-                "truncated": False,
-            }
-
-    events = []
-    llm = VerifiedLLM()
-    agent = MeshAgent(llm=llm, emit=events.append, output_cap=4096, session_dir=tmp_path / "sessions")
-    assert await agent.run("harden cfg.py", asyncio.Event()) is True
-    assert llm.turn == 5  # zero extra parent turns after VERIFIED_NO_GAPS
-    assert len(skeptic_prompts) == 1
-    assert "harden cfg.py" in skeptic_prompts[0]
-    assert str(edited) in skeptic_prompts[0]
-    assert "Candidate final answer: fixed cfg.py" in skeptic_prompts[0]
-    assert (agent.out_dir / "sub_skeptic_t1_0.log").is_file()
-    # Stdout includes skeptic usage-only messages, never error/tool_call from skeptic.
-    assert not any(e["type"] == "error" for e in events)
-    msg_events = [e for e in events if e["type"] == "message"]
-    assert len(msg_events) == 7  # 5 parent + 2 skeptic
-    assert all(m["text"] is None and m["reasoning"] is None for m in msg_events[-2:])
-    records = [json.loads(ln) for ln in agent.session_file.read_text(encoding="utf-8").splitlines()]
-    assert any(r["type"] == "pre_exit_review" and r["verdict"] == "verified" for r in records)
-    assert any(r.get("subagent_id") == "pre_exit_skeptic" and r["type"] == "tool_call" for r in records)
-
-
-async def test_pre_exit_skeptic_gaps_resume_parent_once_and_never_retrigger(tmp_path):
-    target = tmp_path / "app.py"
-    target.write_text("v = 1\n", encoding="utf-8")
-
-    class GapsThenDoneLLM:
-        def __init__(self):
-            self.turn = 0
-            self.fork_count = 0
-
-        def fork_subagent(self, tools):
-            self.fork_count += 1
-            return FakeLLM([reply("Gap 1: app.py:1 still sets v = 1 instead of v = 2.")])
-
-        async def complete(self, history):
-            self.turn += 1
-            if self.turn <= 4:
-                return reply(None, [{"id": f"r{self.turn}", "name": "read", "arguments": {"path": str(target)}}])
-            if self.turn == 5:
-                return reply("First candidate final reply")
-            if self.turn == 6:
-                assert "app.py:1 still sets v = 1" in history[-1]["text"]
-                return reply(None, [{"id": "e1", "name": "edit", "arguments": {"path": str(target), "old_text": "v = 1", "new_text": "v = 2"}}])
-            return reply("Second final reply after fixing gap")
-
-    llm = GapsThenDoneLLM()
+    llm = LongRunLLM()
     agent = MeshAgent(llm=llm, emit=lambda _: None, session_dir=tmp_path / "sessions")
-    assert await agent.run("set v=2", asyncio.Event()) is True
-    assert llm.fork_count == 1  # never re-triggered on turn 7 final reply
-    assert llm.turn == 7
-    assert target.read_text(encoding="utf-8") == "v = 2\n"
-    records = [json.loads(ln) for ln in agent.session_file.read_text(encoding="utf-8").splitlines()]
-    assert any(r["type"] == "pre_exit_review" and r["verdict"] == "gaps" for r in records)
-
-
-async def test_pre_exit_skeptic_error_exits_cleanly_without_stdout_error_or_cost_poison(tmp_path):
-    f = tmp_path / "x.txt"
-    f.write_text("ok", encoding="utf-8")
-
-    class ErrorSkepticLLM:
-        def __init__(self):
-            self.turn = 0
-
-        def fork_subagent(self, tools):
-            return FakeLLM([{"text": None, "reasoning": None, "tool_calls": [], "usage": {}, "api_error": "upstream 502"}])
-
-        async def complete(self, history):
-            self.turn += 1
-            if self.turn <= 4:
-                return {
-                    "text": None,
-                    "reasoning": None,
-                    "tool_calls": [{"id": f"r{self.turn}", "name": "read", "arguments": {"path": str(f)}}],
-                    "usage": {"input": 20, "cacheRead": 0, "output": 5, "cost": {"total": 0.001}},
-                    "stop_reason": "tool_use",
-                    "truncated": False,
-                }
-            return {
-                "text": "final",
-                "reasoning": None,
-                "tool_calls": [],
-                "usage": {"input": 20, "cacheRead": 0, "output": 5, "cost": {"total": 0.001}},
-                "stop_reason": "end_turn",
-                "truncated": False,
-            }
-
-    events = []
-    agent = MeshAgent(llm=ErrorSkepticLLM(), emit=events.append, session_dir=tmp_path / "sessions")
     assert await agent.run("task", asyncio.Event()) is True
-    assert not any(e["type"] == "error" for e in events)
-    msg_events = [e for e in events if e["type"] == "message"]
-    assert len(msg_events) == 5
-    assert all(isinstance(m["usage"].get("cost", {}).get("total"), float) for m in msg_events)
+    assert llm.calls == 7
+    assert llm.fork_count == 0
 
 
-async def test_pre_exit_skeptic_stop_event_cancels_hanging_bash_child(tmp_path, monkeypatch):
-    real_exec = asyncio.create_subprocess_exec
-    spawned = []
-
-    async def py_exec(prog, flag, code, **kwargs):
-        proc = await real_exec(sys.executable, "-u", "-c", code, **kwargs)
-        spawned.append(proc)
-        return proc
-
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", py_exec)
-    f = tmp_path / "x.txt"
-    f.write_text("ok", encoding="utf-8")
-
-    class HangingSkepticLLM:
+async def test_subagent_budget_cap_atomic_across_parallel_waves_and_footer(tmp_path):
+    class BudgetLLM:
         def __init__(self):
-            self.turn = 0
+            self.parent_turn = 0
+            self.forked = 0
 
         def fork_subagent(self, tools):
-            return FakeLLM([reply(None, [{"id": "b1", "name": "bash", "arguments": {"command": "import time; time.sleep(30)", "timeout_s": 30}}])])
+            self.forked += 1
+            idx = self.forked
+
+            class Sub:
+                async def complete(self, history):
+                    await asyncio.sleep(0.02)
+                    # Force spill on subagent 1 to confirm footer stays visible after spill.
+                    return reply(("Z" * 5000) if idx == 1 else f"report {idx}")
+
+            return Sub()
 
         async def complete(self, history):
-            self.turn += 1
-            if self.turn <= 4:
-                return reply(None, [{"id": f"r{self.turn}", "name": "read", "arguments": {"path": str(f)}}])
-            return reply("done")
+            self.parent_turn += 1
+            if self.parent_turn == 1:
+                # 1 invalid call (must NOT consume a budget slot) + 3 valid calls (uses 3/4).
+                return reply(
+                    None,
+                    [
+                        {"id": "bad", "name": "subagent", "arguments": {"prompt": ""}},
+                        {"id": "w1_1", "name": "subagent", "arguments": {"prompt": "host 1"}},
+                        {"id": "w1_2", "name": "subagent", "arguments": {"prompt": "host 2"}},
+                        {"id": "w1_3", "name": "subagent", "arguments": {"prompt": "host 3"}},
+                    ],
+                )
+            if self.parent_turn == 2:
+                res1 = {r["id"]: r for r in history[-1]["results"]}
+                assert res1["bad"]["is_error"] is True
+                assert res1["w1_1"]["is_error"] is False
+                assert "[subagent 1/4 used]" in res1["w1_1"]["content"]
+                assert "spilled" in res1["w1_1"]["content"]
+                assert "[subagent 3/4 used]" in res1["w1_3"]["content"]
+                # Wave 2 requests 3 calls when only 1 slot remains -> 1 runs (4/4), 2 return clean non-error cap msg.
+                return reply(
+                    None,
+                    [
+                        {"id": "w2_1", "name": "subagent", "arguments": {"prompt": "host 4"}},
+                        {"id": "w2_2", "name": "subagent", "arguments": {"prompt": "host 5"}},
+                        {"id": "w2_3", "name": "subagent", "arguments": {"prompt": "host 6"}},
+                    ],
+                )
+            res2 = {r["id"]: r for r in history[-1]["results"]}
+            assert res2["w2_1"]["is_error"] is False and "[subagent 4/4 used]" in res2["w2_1"]["content"]
+            for extra_id in ("w2_2", "w2_3"):
+                assert res2[extra_id]["is_error"] is False
+                assert "Subagent budget reached (4/4 used in this run)" in res2[extra_id]["content"]
+                assert "bash/read/edit/write" in res2[extra_id]["content"]
+            return reply("all finished")
 
-    stop = asyncio.Event()
-
-    async def trigger():
-        await asyncio.sleep(0.25)
-        stop.set()
-
-    stopper = asyncio.create_task(trigger())
-    agent = MeshAgent(llm=HangingSkepticLLM(), emit=lambda _: None, session_dir=tmp_path / "sessions")
-    assert await asyncio.wait_for(agent.run("task", stop), timeout=3.0) is False
-    await stopper
-    assert len(spawned) == 1
-    assert await asyncio.wait_for(spawned[0].wait(), timeout=2.0) != 0
+    llm = BudgetLLM()
+    agent = MeshAgent(llm=llm, emit=lambda _: None, output_cap=4096, session_dir=tmp_path / "sessions", max_subagents=4)
+    assert await agent.run("audit all hosts", asyncio.Event()) is True
+    assert llm.forked == 4
 
 
-async def test_cli_pre_exit_review_config_validation(tmp_path, capsys):
+@pytest.mark.parametrize("bad", [-1, "4", 2.5, True])
+async def test_cli_rejects_invalid_max_subagents_before_start(tmp_path, capsys, bad):
     from mesh_agent import __main__ as cli
 
     cfg = tmp_path / "cfg.json"
-    cfg.write_text(json.dumps({"provider": "openai", "model": "m", "baseUrl": "http://x/v1", "apiKey": "k", "preExitReview": "yes"}))
+    cfg.write_text(json.dumps({"provider": "openai", "model": "m", "baseUrl": "http://x/v1", "apiKey": "k", "maxSubagents": bad}))
     with pytest.raises(SystemExit) as exc:
         await cli.amain(["--config", str(cfg)])
     assert exc.value.code == 2
     captured = capsys.readouterr()
-    assert captured.out == "" and "preExitReview" in captured.err
+    assert captured.out == "" and "maxSubagents" in captured.err
+
+
+async def test_cli_max_subagents_zero_disables_subagent_tool(tmp_path, monkeypatch, capsys):
+    from mesh_agent import __main__ as cli
+
+    seen_tools = []
+
+    async def fake_complete(self, history, **kwargs):
+        seen_tools.append([t["name"] for t in self.tools])
+        return reply("done")
+
+    cfg = tmp_path / "cfg.json"
+    cfg.write_text(json.dumps({"provider": "openai", "model": "m", "baseUrl": "http://127.0.0.1:9/v1", "apiKey": "k", "maxSubagents": 0}))
+    monkeypatch.setattr(ProxyLLM, "complete", fake_complete)
+    monkeypatch.setattr(sys, "stdin", io.StringIO("run"))
+    rc = await cli.amain(["--config", str(cfg), "--session-dir", str(tmp_path / "sessions")])
+    assert rc == 0
+    assert seen_tools == [["bash", "read", "edit", "write", "terminal"]]
 
 
 async def test_depth1_subagent_inherits_authorized_task_context_and_salvages_trail_on_failure(tmp_path):
@@ -2347,16 +2191,17 @@ async def test_depth1_subagent_inherits_authorized_task_context_and_salvages_tra
             assert "Inspected trail" in res["s1"]["content"]
             assert str(target) in res["s1"]["content"]
             assert "secret_finding_here" in res["s1"]["content"]
+            assert "[subagent 1/8 used]" in res["s1"]["content"]
             # max_turns exhaustion also salvages inspected trail cleanly.
             assert res["s2"]["is_error"] is True
             assert "max_turns (1)" in res["s2"]["content"]
             assert "Inspected trail" in res["s2"]["content"]
             assert "secret_finding_here" in res["s2"]["content"]
+            assert "[subagent 2/8 used]" in res["s2"]["content"]
             return reply("parent salvaged both")
 
-    agent = MeshAgent(llm=SalvageLLM(), emit=lambda _: None, session_dir=tmp_path / "sessions", pre_exit_review=False)
+    agent = MeshAgent(llm=SalvageLLM(), emit=lambda _: None, session_dir=tmp_path / "sessions")
     assert await agent.run("Authorized security hardening of local test app", asyncio.Event()) is True
     assert len(seen_sub_prompts) == 2
     assert all("Authorized security hardening of local test app" in p for p in seen_sub_prompts)
     assert "Audit handler.php" in seen_sub_prompts[0]
-    assert "parallel scoped verification" in agent.system_prompt()

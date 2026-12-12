@@ -8,7 +8,7 @@ import signal
 import sys
 
 from . import __version__
-from .agent import MeshAgent, default_compact_threshold, write_ndjson
+from .agent import SUBAGENT_MAX_CALLS_PER_RUN, MeshAgent, default_compact_threshold, write_ndjson
 from .llm import ProxyLLM
 from .tools import MESH_TOOL_DEFS
 
@@ -30,10 +30,13 @@ async def amain(argv: list[str] | None = None) -> int:
     if isinstance(raw_turns, bool) or not isinstance(raw_turns, int) or raw_turns < 0:
         parser.error(f"maxTurns must be a non-negative integer (0 means unlimited), got {raw_turns!r}")
     max_turns = raw_turns or None
-    raw_review = cfg.get("preExitReview", True)
-    if not isinstance(raw_review, bool):
-        parser.error(f"preExitReview must be a boolean, got {raw_review!r}")
-    llm = ProxyLLM(cfg, tools=MESH_TOOL_DEFS)
+    raw_subagents = cfg.get("maxSubagents")
+    raw_subagents = SUBAGENT_MAX_CALLS_PER_RUN if raw_subagents is None else raw_subagents
+    if isinstance(raw_subagents, bool) or not isinstance(raw_subagents, int) or raw_subagents < 0:
+        parser.error(f"maxSubagents must be a non-negative integer, got {raw_subagents!r}")
+    max_subagents = raw_subagents
+    tools = MESH_TOOL_DEFS if max_subagents > 0 else [t for t in MESH_TOOL_DEFS if t["name"] != "subagent"]
+    llm = ProxyLLM(cfg, tools=tools)
     prompt = "" if sys.stdin.isatty() else sys.stdin.read()
     output_cap = int(cfg.get("outputCap") or 16384)
     default_compact = default_compact_threshold(str(cfg.get("provider") or ""), str(cfg.get("model") or ""))
@@ -59,7 +62,7 @@ async def amain(argv: list[str] | None = None) -> int:
         output_cap=output_cap,
         compact_threshold_tok=compact_threshold_tok,
         session_dir=session_dir,
-        pre_exit_review=raw_review,
+        max_subagents=max_subagents,
     )
     ok = False
     try:
