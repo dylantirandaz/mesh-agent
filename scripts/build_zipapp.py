@@ -21,12 +21,14 @@ def build(dest: Path) -> str:
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         main_info = zipfile.ZipInfo("__main__.py", date_time=(2026, 1, 1, 0, 0, 0))
+        main_info.create_system = 3
         zf.writestr(main_info, ENTRYPOINT.encode("utf-8"))
         for path in sorted(PKG_DIR.rglob("*.py")):
             if "__pycache__" in path.parts:
                 continue
             rel = Path("mesh_agent") / path.relative_to(PKG_DIR)
             info = zipfile.ZipInfo(rel.as_posix(), date_time=(2026, 1, 1, 0, 0, 0))
+            info.create_system = 3
             data = path.read_bytes().replace(b"\r\n", b"\n")
             zf.writestr(info, data)
 

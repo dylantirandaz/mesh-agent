@@ -1025,8 +1025,8 @@ async def test_run_has_no_turn_limit_by_default(tmp_path):
 
 def test_system_prompt_requires_persistent_monitoring_when_asked(tmp_path):
     prompt = MeshAgent(llm=FakeLLM([]), emit=lambda _: None, session_dir=tmp_path / "s").system_prompt()
-    assert "continuous monitoring or persistence" in prompt
-    assert "do not finish just because the initial setup worked" in prompt
+    assert "ongoing monitoring or persistence" in prompt
+    assert "instead of idling in sleep loops" in prompt
     assert all(f"`{name}`" in prompt for name in ("bash", "terminal", "read", "edit", "write"))
 
 
@@ -1071,7 +1071,7 @@ async def test_run_outcome_and_tools_closed_on_every_exit_path(tmp_path, monkeyp
 
 async def test_agent_retries_once_with_forced_compaction_on_400_overflow(tmp_path):
     big_file = tmp_path / "big.txt"
-    big_file.write_text("A" * 3000, encoding="utf-8")
+    big_file.write_text(("A" * 100 + "\n") * 30, encoding="utf-8")
     calls = 0
 
     class OverflowOnceLLM:
@@ -1106,7 +1106,7 @@ async def test_agent_retries_once_with_forced_compaction_on_400_overflow(tmp_pat
     assert [e["type"] for e in events] == ["message", "tool_call", "tool_result", "message"]
     assert events[-1]["text"] == "recovered"
     saved = saved_ref(first_trimmed_entry(agent))
-    assert saved.parent == agent.out_dir and "A" * 3000 in saved.read_text(encoding="utf-8")
+    assert saved.parent == agent.out_dir and ("A" * 100) in saved.read_text(encoding="utf-8")
     session_types = [json.loads(ln)["type"] for ln in agent.session_file.read_text(encoding="utf-8").splitlines()]
     assert "compaction" in session_types
 
@@ -1842,7 +1842,7 @@ async def test_subagent_errors_never_emit_stdout_error_or_poison_cost(tmp_path):
             mode = self.sub_idx
 
             class Sub:
-                async def complete(self, history):
+                async def complete(self, history, *, tool_choice=None):
                     if mode == 1:
                         # Empty-usage API error (must NOT emit stdout message or stdout error).
                         return {
@@ -1853,6 +1853,17 @@ async def test_subagent_errors_never_emit_stdout_error_or_poison_cost(tmp_path):
                             "stop_reason": "error",
                             "truncated": False,
                             "api_error": "upstream 502",
+                        }
+                    if tool_choice == "none":
+                        # Wrap-up also returns empty-usage api_error (must NOT poison stdout cost).
+                        return {
+                            "text": None,
+                            "reasoning": None,
+                            "tool_calls": [],
+                            "usage": {},
+                            "stop_reason": "error",
+                            "truncated": False,
+                            "api_error": "wrapup unavailable",
                         }
                     # Exhaust max_turns=1 cleanly without emitting stdout error.
                     return {
@@ -2022,8 +2033,8 @@ def test_parent_cancel_propagates_to_forked_subagent_llms():
 # ----- v0.9.0-rc1 tests ---------------------------------------------------------------------
 
 
-def test_version_is_090_rc1():
-    assert __version__ == "0.9.0-rc1"
+def test_version_is_091_rc3():
+    assert __version__ == "0.9.1-rc3"
 
 
 async def test_no_pre_exit_skeptic_on_long_run(tmp_path):
@@ -2065,8 +2076,12 @@ async def test_subagent_budget_cap_atomic_across_parallel_waves_and_footer(tmp_p
             class Sub:
                 async def complete(self, history):
                     await asyncio.sleep(0.02)
-                    # Force spill on subagent 1 to confirm footer stays visible after spill.
-                    return reply(("Z" * 5000) if idx == 1 else f"report {idx}")
+                    # Force spill on subagent 1 (realistic non-degenerate text) to confirm footer stays visible after spill.
+                    big_report = "\n".join(
+                        f"finding {k}: host-{k % 17} port {8000 + k} detail={k * 31:x} path=/srv/app_{k}/handler.py"
+                        for k in range(80)
+                    )
+                    return reply(big_report if idx == 1 else f"report {idx}")
 
             return Sub()
 

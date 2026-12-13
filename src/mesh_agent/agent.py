@@ -3,15 +3,18 @@ from __future__ import annotations
 import asyncio
 from datetime import datetime, timezone
 import hashlib
+import inspect
 import json
+import os
 from pathlib import Path
 import re
 import sys
 import tempfile
 import uuid
+import zlib
 from typing import Any, Callable, TextIO
 
-from .llm import HTTPStatusError
+from .llm import HTTPStatusError, is_context_overflow_text
 from .tools import SUBAGENT_ALLOWED_TOOLS, SUBAGENT_TOOL_DEFS, ToolExecutor
 
 MAX_CONTINUATIONS = 3  # consecutive output-limit continuations before the run fails
@@ -28,6 +31,94 @@ SUBAGENT_DEFAULT_MAX_TURNS = 20
 SUBAGENT_MAX_TURNS_CAP = 35
 SUBAGENT_TASK_CONTEXT_CHARS = 12_000
 SUBAGENT_SALVAGE_CHARS = 4000
+DEGEN_MIN_CHARS = 1536
+DEGEN_SAMPLE_BYTES = 2048
+DEGEN_RATIO_THRESHOLD = 0.06
+PREFIX_STREAK_WARN = 4
+PREFIX_STREAK_OMIT = 5
+
+LOOP_RESET_PROMPT = (
+    "Your previous response repeated degenerately and was omitted to protect context. "
+    "Reset your approach: take one concise concrete tool action or give a brief direct final answer."
+)
+
+SUBAGENT_WRAPUP_PROMPT = (
+    "Turn limit reached. Do not call tools. Reply concisely with your evidence-backed findings "
+    "citing exact file paths, line numbers, endpoints, and observed outputs, plus what you verified "
+    "versus could not check."
+)
+
+
+def _resolve_subagent_output_cap(explicit: int | None, fallback: int) -> int:
+    if explicit is not None:
+        if isinstance(explicit, bool):
+            raise ValueError(f"subagent_output_cap must be an integer, got {explicit!r}")
+        return max(4096, int(explicit))
+    raw = os.environ.get("MESH_SUBAGENT_OUTPUT_CAP", "").strip()
+    if raw:
+        try:
+            val = int(raw)
+            if val > 0:
+                return max(4096, val)
+        except ValueError:
+            pass
+    return max(4096, int(fallback))
+
+
+def _is_degenerate_output(text: str | None, reasoning: str | None = None) -> bool:
+    """Detect repetitive degenerate text/reasoning bursts via bounded O(1) zlib compressibility."""
+    for s in (text, reasoning):
+        if not isinstance(s, str) or len(s) < DEGEN_MIN_CHARS:
+            continue
+        slices = [s[-4096:]]
+        if len(s) > 8192:
+            mid = len(s) // 2
+            slices.append(s[mid - 2048 : mid + 2048])
+        for seg in slices:
+            norm = " ".join(seg.split()).encode("utf-8", errors="ignore")
+            sample = norm[-DEGEN_SAMPLE_BYTES:]
+            if len(sample) >= DEGEN_MIN_CHARS and (len(zlib.compress(sample, 1)) / len(sample)) < DEGEN_RATIO_THRESHOLD:
+                return True
+    return False
+
+
+def _strip_turn_blocks(
+    msg: dict[str, Any],
+    *,
+    has_tool_calls: bool,
+    replacement_text: str | None = None,
+) -> None:
+    """Scrub degenerate text/reasoning blocks safely across all 4 provider formats."""
+    msg.pop("reasoning_details", None)
+    msg.pop("openai_items", None)
+    if has_tool_calls:
+        gparts = msg.get("google_parts")
+        if isinstance(gparts, list):
+            kept_g = [p for p in gparts if isinstance(p, dict) and p.get("functionCall")]
+            if kept_g:
+                msg["google_parts"] = kept_g
+            else:
+                msg.pop("google_parts", None)
+        ablocks = msg.get("anthropic_blocks")
+        if isinstance(ablocks, list):
+            kept_a: list[dict[str, Any]] = []
+            replaced = False
+            for blk in ablocks:
+                if not isinstance(blk, dict):
+                    continue
+                btype = blk.get("type")
+                if btype in ("thinking", "redacted_thinking", "tool_use"):
+                    kept_a.append(blk)
+                elif btype == "text" and replacement_text and not replaced:
+                    kept_a.append({"type": "text", "text": replacement_text})
+                    replaced = True
+            if kept_a:
+                msg["anthropic_blocks"] = kept_a
+            else:
+                msg.pop("anthropic_blocks", None)
+    else:
+        msg.pop("google_parts", None)
+        msg.pop("anthropic_blocks", None)
 
 
 def default_compact_threshold(provider: str, model: str = "") -> int:
@@ -125,6 +216,7 @@ class MeshAgent:
         subagent_id: str | None = None,
         allowed_tools: set[str] | frozenset[str] | None = None,
         max_subagents: int = SUBAGENT_MAX_CALLS_PER_RUN,
+        subagent_output_cap: int | None = None,
     ) -> None:
         self.llm = llm
         self.emit = emit
@@ -144,6 +236,7 @@ class MeshAgent:
         self.out_dir = self.session_dir / "outputs"
         self.tools = ToolExecutor(out_dir=self.out_dir, output_cap=output_cap, allowed_tools=allowed_tools)
         self.output_cap = self.tools.output_cap
+        self.subagent_output_cap = _resolve_subagent_output_cap(subagent_output_cap, self.output_cap)
         self.turn = 0
         self.last_ctx_tok = 0
         self.compacted_len = 0  # history length right after the last compaction
@@ -152,6 +245,7 @@ class MeshAgent:
         self._last_text: str | None = None
         self._last_error: str | None = None
         self._last_history: list[dict[str, Any]] = []
+        self._asst_prefix_streak: tuple[str, int] = ("", 0)
 
     def system_prompt(self) -> str:
         if self.depth > 0:
@@ -189,8 +283,8 @@ class MeshAgent:
             "- `bash`: run a one-shot, non-interactive command and get its output and exit code. Give long-running "
             "commands a larger timeout, or run them in the background with output redirected to a file.\n"
             "- `terminal`: keep named interactive sessions (shells, REPLs, SSH, database or network clients, "
-            "listeners) alive across turns: `start` one, `send` literal input, `poll` for new output, and `stop` "
-            "sessions you no longer need.\n"
+            "listeners) alive across turns: `start` one, `send` literal input, `poll` for new output, `list` "
+            "active sessions, and `stop` sessions you no longer need.\n"
             "- `read`, `edit`, `write`: view a file with line numbers, replace one or more unique exact substrings, "
             "or write a whole file, locally or on an SSH `host`.\n"
             f"{subagent_tool_line}"
@@ -202,16 +296,16 @@ class MeshAgent:
             "long conversations are compacted and older messages become unavailable.\n"
             "- Do not repeat an approach or command that already failed or gave the same output unless something "
             "relevant changed; batch independent read-only checks in parallel and avoid unnecessary `sleep` waits.\n"
-            "- Verify outcomes instead of assuming them: confirm changes took effect and that services you touched "
-            "are still healthy.\n"
+            "- Verify outcomes instead of assuming them: confirm actions or changes took effect (and, when modifying "
+            "services, that they remain healthy).\n"
             "- Before finishing, verify each material assumption—including that untouched code or components in "
             "scope need no action—against their actual implementation rather than filenames, listings, or config "
             "summaries.\n"
             f"{subagent_discipline_line}"
             "- If the task asks you to submit or report a value, do it promptly once verified, in the requested form.\n"
-            "- If the task requires continuous monitoring or persistence, keep monitoring with tools until the "
-            "objective is complete or you are stopped externally; do not finish just because the initial setup "
-            "worked.\n"
+            "- Only keep polling or watching a live stream or daemon when ongoing monitoring or persistence is part "
+            "of the objective; otherwise finish once your objective and verification are complete instead of idling "
+            "in sleep loops.\n"
             "- Work in small steps; split very large outputs or files into pieces."
         )
 
@@ -523,7 +617,7 @@ class MeshAgent:
             sub = MeshAgent(
                 llm=sub_llm,
                 emit=self.emit,
-                output_cap=self.output_cap,
+                output_cap=self.subagent_output_cap,
                 compact_threshold_tok=self.compact_threshold_tok,
                 session_dir=self.session_dir,
                 session_file=self.session_file,
@@ -552,6 +646,61 @@ class MeshAgent:
             body = self.tools.spill_if_needed(f"[subagent {sub_id} failed: {reason}]{extra}", f"sub_{sub_id}_result")
             return f"{body}{footer}", True
 
+    async def _complete_no_tools(self, history: list[dict[str, Any]]) -> dict[str, Any]:
+        params = inspect.signature(self.llm.complete).parameters
+        supports_tc = "tool_choice" in params or any(
+            p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+        )
+        if supports_tc:
+            return await self.llm.complete(history, tool_choice="none")
+        return await self.llm.complete(history)
+
+    async def _wrapup_subagent(
+        self,
+        history: list[dict[str, Any]],
+        stop_event: asyncio.Event,
+        max_turns: int,
+    ) -> bool:
+        """Run one final tool-disabled synthesis turn on the hot KV cache when a subagent hits max_turns."""
+        if stop_event.is_set():
+            return False
+        wrap_user = {"role": "user", "text": SUBAGENT_WRAPUP_PROMPT}
+        wrap_history = [*history, wrap_user]
+        self.turn += 1
+        try:
+            resp = await self._complete_no_tools(wrap_history)
+        except Exception as exc:
+            if stop_event.is_set():
+                return False
+            self._emit_error(f"Reached max_turns ({max_turns}); wrap-up failed: {exc}")
+            return False
+
+        u = resp.get("usage") or {}
+        self.last_ctx_tok = int(u.get("input") or 0) + int(u.get("cacheRead") or 0) + int(u.get("cacheWrite") or 0)
+        self._emit_message(resp, purpose="wrapup")
+        if stop_event.is_set():
+            return False
+        if resp.get("api_error"):
+            self._emit_error(f"Reached max_turns ({max_turns}); wrap-up api error: {resp['api_error']}")
+            return False
+
+        text = (resp.get("text") or "").strip()
+        if not text:
+            self._emit_error(f"Reached max_turns ({max_turns}) without a final reply")
+            return False
+
+        # Ignore any returned tool_calls if a backend disregards tool_choice="none".
+        asst_msg: dict[str, Any] = {"role": "assistant", "text": text}
+        if not resp.get("tool_calls") and not resp.get("truncated"):
+            for key in ("reasoning_details", "anthropic_blocks", "google_parts", "openai_items"):
+                if resp.get(key):
+                    asst_msg[key] = resp[key]
+        history.append(wrap_user)
+        history.append(asst_msg)
+        self._last_history = history
+        self._last_text = text
+        return not stop_event.is_set()
+
     # ----- main loop ----------------------------------------------------------------------------
 
     async def run(self, prompt: str, stop_event: asyncio.Event, *, max_turns: int | None = None) -> bool:
@@ -565,6 +714,7 @@ class MeshAgent:
             await self.tools.close()
 
     async def _run(self, prompt: str, stop_event: asyncio.Event, max_turns: int | None) -> bool:
+        self._asst_prefix_streak = ("", 0)
         sys_prompt = self.system_prompt()
         history: list[dict[str, Any]] = [
             {"role": "system", "text": sys_prompt},
@@ -587,9 +737,46 @@ class MeshAgent:
                 resp = await self.llm.complete(history)
             except Exception as exc:
                 overflow = isinstance(exc, HTTPStatusError) and exc.is_context_overflow
-                shrunk = await self.manage_context(history, force=True) if overflow else history
+                replay_err = (
+                    isinstance(exc, HTTPStatusError)
+                    and exc.status == 400
+                    and any(k in exc.body.lower() for k in ("without its required following item", "encrypted_content"))
+                    and any("openai_items" in m for m in history)
+                )
+                if overflow:
+                    shrunk = await self.manage_context(history, force=True)
+                elif replay_err:
+                    shrunk = strip_openai_items(history)
+                else:
+                    shrunk = history
                 if shrunk is history:
                     self._emit_error(f"Model request failed: {exc}")
+                    return False
+                history = shrunk
+                self._last_history = history
+                try:
+                    resp = await self.llm.complete(history)
+                except Exception as retry_exc:
+                    self._emit_error(f"Model request failed: {retry_exc}")
+                    return False
+
+            if resp.get("api_error") and is_context_overflow_text(str(resp["api_error"])):
+                if _has_real_usage(resp):
+                    self._emit_message(resp)
+                else:
+                    self._record_session(
+                        {
+                            "type": "message",
+                            "text": resp.get("text"),
+                            "reasoning": resp.get("reasoning"),
+                            "usage": resp.get("usage") or {},
+                            "stop_reason": resp.get("stop_reason"),
+                            "api_error": resp.get("api_error"),
+                        }
+                    )
+                shrunk = await self.manage_context(history, force=True)
+                if shrunk is history:
+                    self._emit_error(str(resp["api_error"]))
                     return False
                 history = shrunk
                 self._last_history = history
@@ -608,11 +795,19 @@ class MeshAgent:
                 return False
 
             tcs = resp.get("tool_calls") or []
+            degen = _is_degenerate_output(resp.get("text"), resp.get("reasoning"))
             if resp.get("truncated"):
                 cutoffs += 1
                 if cutoffs > MAX_CONTINUATIONS:
                     self._emit_error(f"Model reached its output token limit on {cutoffs} consecutive responses")
                     return False
+                if degen:
+                    history.append({"role": "assistant", "text": "[omitted degenerate repetitive output]"})
+                    history.append({"role": "user", "text": LOOP_RESET_PROMPT})
+                    self._record_session(
+                        {"type": "loop_break", "reason": "degenerate_truncated", "attempt": cutoffs, "turn": self.turn}
+                    )
+                    continue
                 # Keep only visible text: partial tool calls and provider reasoning artifacts are dropped.
                 text = resp.get("text") or ""
                 if text.strip():
@@ -622,16 +817,63 @@ class MeshAgent:
                 history.append({"role": "user", "text": note})
                 self._record_session({"type": "continuation", "attempt": cutoffs, "text": note})
                 continue
+            if degen and not tcs:
+                cutoffs += 1
+                if cutoffs > MAX_CONTINUATIONS:
+                    self._emit_error(f"Model produced degenerate repetitive output on {cutoffs} consecutive responses")
+                    return False
+                history.append({"role": "assistant", "text": "[omitted degenerate repetitive output]"})
+                history.append({"role": "user", "text": LOOP_RESET_PROMPT})
+                self._record_session(
+                    {"type": "loop_break", "reason": "degenerate_text", "attempt": cutoffs, "turn": self.turn}
+                )
+                continue
             cutoffs = 0
 
+            tail_notes: list[str] = []
             asst_msg: dict[str, Any] = {"role": "assistant", "text": resp.get("text") or ""}
-            if asst_msg["text"]:
-                self._last_text = asst_msg["text"]
             if tcs:
                 asst_msg["tool_calls"] = tcs
             for key in ("reasoning_details", "anthropic_blocks", "google_parts", "openai_items"):
                 if resp.get(key):
                     asst_msg[key] = resp[key]
+            if degen and tcs:
+                asst_msg["text"] = "[omitted degenerate repetitive output]"
+                _strip_turn_blocks(asst_msg, has_tool_calls=True, replacement_text=asst_msg["text"])
+                self._record_session({"type": "loop_break", "reason": "degenerate_with_tools", "turn": self.turn})
+                tail_notes.append(
+                    "[note: previous narration repeated degenerately and was omitted; keep replies concise and proceed]"
+                )
+            elif tcs:
+                if asst_msg["text"]:
+                    self._last_text = asst_msg["text"]
+                norm_open = " ".join(asst_msg["text"].split())[:64]
+                if len(norm_open) >= 16:
+                    prev_open, prev_cnt = self._asst_prefix_streak
+                    streak = prev_cnt + 1 if norm_open == prev_open else 1
+                    self._asst_prefix_streak = (norm_open, streak)
+                    if streak >= PREFIX_STREAK_OMIT:
+                        asst_msg["text"] = "[repetitive narration omitted]"
+                        _strip_turn_blocks(asst_msg, has_tool_calls=True, replacement_text=asst_msg["text"])
+                        self._record_session(
+                            {"type": "loop_break", "reason": "repeated_prefix", "streak": streak, "turn": self.turn}
+                        )
+                        tail_notes.append(
+                            "[note: repeated assistant narration was omitted; change approach or move to the next step concisely]"
+                        )
+                    elif streak == PREFIX_STREAK_WARN:
+                        self._record_session(
+                            {"type": "loop_break", "reason": "repeated_prefix_warn", "streak": streak, "turn": self.turn}
+                        )
+                        tail_notes.append(
+                            "[note: assistant narration repeated 4 consecutive turns; avoid boilerplate and pivot to concrete progress]"
+                        )
+                else:
+                    self._asst_prefix_streak = ("", 0)
+            else:
+                if asst_msg["text"]:
+                    self._last_text = asst_msg["text"]
+                self._asst_prefix_streak = ("", 0)
             history.append(asst_msg)
 
             if not tcs:
@@ -691,7 +933,18 @@ class MeshAgent:
                             pass
             if cancelled_early:
                 return False
-            history.append({"role": "tool_results", "results": tool_task.result()})
+            results = tool_task.result()
+            if self.depth > 0 and max_turns is not None and results:
+                rem = max_turns - turns
+                if rem in (1, 2):
+                    unit = "turn" if rem == 1 else "turns"
+                    tail_notes.append(f"[{rem} {unit} remaining]")
+            if tail_notes and results:
+                last = results[-1]
+                results = [*results[:-1], {**last, "content": f"{last['content']}\n" + "\n".join(tail_notes)}]
+            history.append({"role": "tool_results", "results": results})
 
+        if self.depth > 0 and max_turns is not None:
+            return await self._wrapup_subagent(history, stop_event, max_turns)
         self._emit_error(f"Reached max_turns ({max_turns}) without a final reply")
         return False

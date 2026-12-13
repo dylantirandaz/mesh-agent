@@ -17,7 +17,22 @@ from typing import Any
 
 
 _TRAIL_RE = re.compile(r",\s*([}\]])")
-_RETRYABLE_HTTP = {429, 500, 502, 503, 504, 529}
+_RETRYABLE_HTTP = {408, 429, 500, 502, 503, 504, 520, 521, 522, 523, 524, 529}
+_RETRYABLE_ANTHROPIC_ERRORS = frozenset({"overloaded_error", "rate_limit_error", "api_error"})
+_REFUSAL_MARKERS = (
+    "refusal", "response refused", "request refused", "content_filter", "content filter",
+    "blockreason", "moderation",
+)
+_NON_RETRYABLE_ERROR_MARKERS = (
+    *_REFUSAL_MARKERS,
+    "invalid_request_error", "invalid request", "policy", "safety", "prohibited",
+    "disallowed", "violat", "blocked by", "unauthorized", "forbidden",
+)
+_TRANSIENT_ERROR_MARKERS = (
+    "timeout", "timed out", "upstream", "temporarily unavailable", "service unavailable",
+    "bad gateway", "overloaded", "rate limit", "too many requests", "try again",
+    "connection reset", "internal server error",
+)
 _MAX_RETRY_AFTER_S = 30.0
 _OVERFLOW_MARKERS = (
     "too long",
@@ -57,25 +72,59 @@ def _parse_retry_after(header: str | None, *, cap_s: float = _MAX_RETRY_AFTER_S)
     return max(0.0, min(cap_s, delta))
 
 
-def _retryable_http200_error(payload: Any) -> int | None:
+def _retryable_http200_error(payload: Any) -> int | str | None:
     if not isinstance(payload, dict):
         return None
+    if payload.get("stop_reason") == "refusal":
+        return None
+    prompt_fb = payload.get("promptFeedback")
+    if isinstance(prompt_fb, dict) and prompt_fb.get("blockReason"):
+        return None
+    if payload.get("type") == "error":
+        err = payload.get("error")
+        if isinstance(err, dict):
+            etype = err.get("type")
+            if etype in _RETRYABLE_ANTHROPIC_ERRORS:
+                return str(etype)
+        return None
+
     errors: list[Any] = [payload.get("error")]
     choices = payload.get("choices")
     if isinstance(choices, list) and choices and isinstance(choices[0], dict):
+        if choices[0].get("finish_reason") == "content_filter":
+            return None
         errors.append(choices[0].get("error"))
+
+    has_error = False
     for err in errors:
+        if not err:
+            continue
+        has_error = True
         if not isinstance(err, dict):
             continue
+        detail = f"{err.get('code') or ''} {err.get('type') or ''} {err.get('message') or ''}".lower()
+        if any(m in detail for m in _REFUSAL_MARKERS):
+            continue
         code = err.get("code")
-        if isinstance(code, bool) or code is None:
+        if not isinstance(code, bool) and code is not None:
+            try:
+                code_int = int(code)
+            except (TypeError, ValueError):
+                code_int = None
+            if code_int is not None:
+                if code_int in _RETRYABLE_HTTP:
+                    return code_int
+                continue
+        if any(m in detail for m in _NON_RETRYABLE_ERROR_MARKERS):
             continue
-        try:
-            code_int = int(code)
-        except (TypeError, ValueError):
-            continue
-        if code_int in _RETRYABLE_HTTP:
-            return code_int
+        if any(m in detail for m in _TRANSIENT_ERROR_MARKERS):
+            return "transient_error"
+
+    if not has_error and "choices" in payload and isinstance(choices, list) and len(choices) == 0:
+        return "empty_choices"
+    candidates = payload.get("candidates")
+    if not has_error and "candidates" in payload and isinstance(candidates, list) and len(candidates) == 0:
+        return "empty_candidates"
     return None
 
 
@@ -174,6 +223,11 @@ def _merge_user_turns(msgs: list[dict[str, Any]], key: str) -> list[dict[str, An
     return merged
 
 
+def is_context_overflow_text(text: str | None) -> bool:
+    lower = (text or "").lower()
+    return any(k in lower for k in _OVERFLOW_MARKERS)
+
+
 class HTTPStatusError(RuntimeError):
     def __init__(self, status: int, body: str) -> None:
         super().__init__(f"HTTP {status}: {body}")
@@ -184,8 +238,7 @@ class HTTPStatusError(RuntimeError):
     def is_context_overflow(self) -> bool:
         if self.status == 413:
             return True
-        text = self.body.lower()
-        return self.status == 400 and any(k in text for k in _OVERFLOW_MARKERS)
+        return self.status in (400, 422) and is_context_overflow_text(self.body)
 
 
 class ProxyLLM:
@@ -258,6 +311,8 @@ class ProxyLLM:
             try:
                 with urllib.request.urlopen(req, timeout=self.request_timeout) as resp:
                     parsed = json.loads(resp.read().decode("utf-8", errors="replace"))
+                if not isinstance(parsed, dict):
+                    raise ValueError(f"Expected JSON object from LLM API, got {type(parsed).__name__}")
                 if _retryable_http200_error(parsed) is not None and attempt + 1 < self.max_retries:
                     delay = min(20.0, self.retry_base_sec * (2**attempt)) + random.uniform(0.0, 0.5)
                     if not self._wait_retry(delay):
@@ -426,6 +481,11 @@ class ProxyLLM:
         api_error = None
         if err or not raw.get("choices") or finish_reason == "error":
             detail = err.get("message") if isinstance(err, dict) else err
+            if isinstance(err, dict) and isinstance(err.get("metadata"), dict):
+                meta_raw = err["metadata"].get("raw")
+                if isinstance(meta_raw, str) and meta_raw.strip() and meta_raw.strip() not in str(detail or ""):
+                    snippet = meta_raw.strip()[:300]
+                    detail = f"{detail}: {snippet}" if detail else snippet
             api_error = str(detail or "OpenRouter returned no choices")
         r_details = msg.get("reasoning_details") if isinstance(msg.get("reasoning_details"), list) else None
         return {

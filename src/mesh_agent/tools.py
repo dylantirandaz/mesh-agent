@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import codecs
+import hashlib
 import math
 import os
 from pathlib import Path
@@ -13,13 +14,19 @@ import signal
 import stat
 import subprocess
 import tempfile
+from time import monotonic as _monotonic
 from typing import Any
 
 
-_TERMINAL_ACTIONS = ("start", "send", "poll", "stop")
+_TERMINAL_ACTIONS = ("start", "send", "poll", "list", "stop")
 _TERMINAL_BACKLOG = 256 * 1024  # reader pauses (kernel PTY buffer applies backpressure) beyond this
 _TERMINAL_QUIET_S = 0.25  # output-free interval that ends a wait once non-echo output arrived
 _BASH_MAX_BUFFER_BYTES = 16 * 1024 * 1024  # in-memory capture cap; excess is drained to EOF
+_BASH_DUP_HISTORY = 8
+_READ_LINE_CAP = 2000
+_EDIT_SNIPPET_CONTEXT = 2
+_EDIT_SNIPPET_MAX_LINES = 30
+_EDIT_SNIPPET_MAX_CHARS = 2400
 
 
 MESH_TOOL_DEFS: list[dict[str, Any]] = [
@@ -106,19 +113,20 @@ MESH_TOOL_DEFS: list[dict[str, Any]] = [
         "description": (
             "Persistent interactive terminal sessions backed by a real PTY (POSIX only). "
             "start creates a named session running command (default bash); send writes literal input "
-            "(include a trailing newline yourself); poll returns only new output; stop kills the session's "
-            "process group. timeout_s is the maximum time to wait for output, not a process lifetime."
+            "(include a trailing newline yourself, or '\\x03' for Ctrl-C); poll returns only new output; "
+            "list shows active sessions and status; stop kills the session's process group. "
+            "timeout_s is the maximum time to wait for output, not a process lifetime."
         ),
         "parameters": {
             "type": "object",
             "properties": {
                 "action": {"type": "string", "enum": list(_TERMINAL_ACTIONS), "description": "Operation to perform."},
-                "session": {"type": "string", "description": "Caller-chosen nonempty session name."},
+                "session": {"type": "string", "description": "Caller-chosen nonempty session name (required unless action is list)."},
                 "command": {"type": "string", "description": "For start: command to run (default bash)."},
                 "input": {"type": "string", "description": "For send: literal text to write; no newline is added."},
                 "timeout_s": {"type": "number", "description": "Maximum seconds to wait for output (default 1)."},
             },
-            "required": ["action", "session"],
+            "required": ["action"],
         },
     },
     {
@@ -356,6 +364,7 @@ class ToolExecutor:
         self._terminals: dict[str, _Terminal] = {}
         self._starting_terminals: set[str] = set()
         self._file_locks: dict[tuple[str, str], asyncio.Lock] = {}
+        self._recent_bash: dict[str, tuple[int, str, int]] = {}
 
     @staticmethod
     def _normalize_host(host: Any) -> str | None:
@@ -459,10 +468,21 @@ class ToolExecutor:
             return detail or f"remote write failed (rc={rc})"
         return None
 
+    def _record_bash_result(self, command: str, rc: int, out_digest: str) -> int:
+        """Track consecutive identical outputs per normalized command in a bounded LRU ring."""
+        key = hashlib.sha256(command.strip().encode("utf-8", errors="replace")).hexdigest()
+        prev = self._recent_bash.pop(key, None)
+        count = prev[2] + 1 if (prev is not None and prev[0] == rc and prev[1] == out_digest) else 1
+        self._recent_bash[key] = (rc, out_digest, count)
+        while len(self._recent_bash) > _BASH_DUP_HISTORY:
+            self._recent_bash.pop(next(iter(self._recent_bash)))
+        return count
+
     async def exec_bash(self, command: str, timeout_s: int, tag: str) -> tuple[str, bool]:
         if not command.strip():
             return "error: empty command", True
         to_s = max(1, int(timeout_s or 120))
+        started = _monotonic()
         kwargs: dict[str, Any] = {
             "stdin": asyncio.subprocess.DEVNULL,
             "stdout": asyncio.subprocess.PIPE,
@@ -514,7 +534,10 @@ class ToolExecutor:
             reader.cancel()
             raise
 
-        text = b"".join(chunks).decode("utf-8", errors="replace") if chunks else ""
+        elapsed = _monotonic() - started
+        raw_bytes = b"".join(chunks) if chunks else b""
+        raw_text = raw_bytes.decode("utf-8", errors="replace") if raw_bytes else ""
+        text = raw_text
         rc = -1 if timed_out else (proc.returncode or 0)
         if dropped[0] > 0:
             text = f"{text}\n[output exceeded {_BASH_MAX_BUFFER_BYTES} bytes; {dropped[0]} trailing bytes dropped]".strip()
@@ -526,7 +549,29 @@ class ToolExecutor:
             text = f"{text}\n[exit code {rc}]".strip()
         elif not text.strip():
             text = "(no output, exit code 0)"
-        return self.spill_if_needed(text, tag), timed_out
+
+        out_hash = hashlib.sha256(raw_bytes)
+        if dropped[0] > 0:
+            out_hash.update(f":{dropped[0]}".encode("ascii"))
+        dup_count = self._record_bash_result(command, rc, out_hash.hexdigest())
+
+        notes: list[str] = []
+        if not timed_out and elapsed >= 5.0:
+            notes.append(f"[elapsed {elapsed:.1f}s]")
+        if not timed_out and rc == 0 and elapsed >= 15.0 and not raw_text.strip():
+            notes.append(
+                "[note: command exited 0 with no output; avoid passive waiting when active inspection, "
+                "testing, or next steps remain]"
+            )
+        if dup_count >= 2:
+            notes.append(
+                "[note: identical command returned identical output again; change approach or move to "
+                "the next step unless waiting on a state change]"
+            )
+        out = self.spill_if_needed(text, tag)
+        if notes:
+            out = f"{out}\n" + "\n".join(notes)
+        return out, timed_out
 
     def _exec_read_sync(self, path_str: str, offset: int, limit: int, host: str | None, tag: str) -> tuple[str, bool]:
         if not path_str.strip():
@@ -545,6 +590,8 @@ class ToolExecutor:
                     for total, ln in enumerate(fh, 1):
                         if off <= total < off + lim:
                             clean = ln.rstrip("\r\n")
+                            if len(clean) > _READ_LINE_CAP:
+                                clean = f"{clean[:_READ_LINE_CAP]} ... [line truncated: {len(clean)} chars]"
                             numbered.append(f"{total:5d} | {clean}")
             except Exception as exc:
                 return f"error reading {path_str}: {exc}", True
@@ -560,14 +607,16 @@ class ToolExecutor:
             'if [ ! -f "$p" ]; then echo "__MESH_ERR__: file not found: $p"; exit 1; fi\n'
             'tot=$(wc -l < "$p" 2>/dev/null || echo 0)\n'
             'echo "__MESH_TOTAL__ $tot"\n'
-            f'awk \'NR>={off} && NR<={end} {{printf "%5d | %s\\n", NR, $0}}\' "$p"\n'
+            f'awk \'NR>{end}{{exit}} NR>={off} {{sub(/\\r$/, ""); n=length($0); '
+            f'if (n>{_READ_LINE_CAP}) printf "%5d | %s ... [line truncated: %d chars]\\n", NR, substr($0, 1, {_READ_LINE_CAP}), n; '
+            f'else printf "%5d | %s\\n", NR, $0}}\' < "$p"\n'
         )
         rc, raw_out, err = _ssh_run(target, script, timeout_s=20.0)
         out = raw_out.decode("utf-8", errors="replace")
         if rc != 0 or out.startswith("__MESH_ERR__:"):
             detail = (out if out.startswith("__MESH_ERR__:") else (err or out)).replace("__MESH_ERR__:", "").strip()
             return f"error reading {target}:{path_str}: {detail}", True
-        lines = out.splitlines()
+        lines = out[:-1].split("\n") if out.endswith("\n") else (out.split("\n") if out else [])
         total, body = "?", lines
         if lines and lines[0].startswith("__MESH_TOTAL__ "):
             total = lines[0].split(" ", 1)[1].strip()
@@ -609,6 +658,57 @@ class ToolExecutor:
             return None, "error: new_text must be a string"
         return [(old_text, new_text)], None
 
+    @staticmethod
+    def _format_edit_snippet(updated: str, line_spans: list[tuple[int, int]]) -> str:
+        raw_lines = updated.split("\n")
+        if raw_lines and raw_lines[-1] == "":
+            raw_lines.pop()
+        all_lines = [ln[:-1] if ln.endswith("\r") else ln for ln in raw_lines]
+        if not all_lines or not line_spans:
+            return ""
+        total = len(all_lines)
+        windows: list[tuple[int, int]] = []
+        for s_ln, e_ln in sorted(line_spans):
+            lo = max(1, s_ln - _EDIT_SNIPPET_CONTEXT)
+            hi = min(total, e_ln + _EDIT_SNIPPET_CONTEXT)
+            if lo > hi:
+                continue
+            if windows and lo <= windows[-1][1] + 1:
+                windows[-1] = (windows[-1][0], max(windows[-1][1], hi))
+            else:
+                windows.append((lo, hi))
+        out_lines: list[str] = []
+        chars = 0
+        line_count = 0
+        truncated = False
+        for w_idx, (lo, hi) in enumerate(windows):
+            need_sep = w_idx > 0
+            for ln in range(lo, hi + 1):
+                if line_count >= _EDIT_SNIPPET_MAX_LINES or chars >= _EDIT_SNIPPET_MAX_CHARS:
+                    truncated = True
+                    break
+                raw_ln = all_lines[ln - 1]
+                if len(raw_ln) > _READ_LINE_CAP:
+                    raw_ln = f"{raw_ln[:_READ_LINE_CAP]} ... [line truncated: {len(raw_ln)} chars]"
+                formatted = f"{ln:5d} | {raw_ln}"
+                if line_count > 0 and chars + len(formatted) + 1 > _EDIT_SNIPPET_MAX_CHARS:
+                    truncated = True
+                    break
+                if len(formatted) > _EDIT_SNIPPET_MAX_CHARS:
+                    formatted = formatted[: _EDIT_SNIPPET_MAX_CHARS - 24] + " ... [line truncated]"
+                if need_sep:
+                    out_lines.append("  ...")
+                    chars += 6
+                    need_sep = False
+                out_lines.append(formatted)
+                chars += len(formatted) + 1
+                line_count += 1
+            if truncated:
+                break
+        if truncated:
+            out_lines.append("... [snippet truncated; use read() for full file]")
+        return "\n".join(out_lines)
+
     def _exec_edit_sync(
         self,
         path_str: str,
@@ -649,11 +749,18 @@ class ToolExecutor:
             return f"edit error ({label}): file is not valid UTF-8; use bash", True
 
         updated = content
-        first_span: tuple[int, int] | None = None
+        spans: list[tuple[int, int]] = []
         multi = len(hunks) > 1
         for i, (old_text, new_text) in enumerate(hunks, 1):
             prefix = f"hunk {i} " if multi else ""
             count = updated.count(old_text)
+            if count == 0 and "\r\n" in updated and "\r" not in old_text:
+                crlf_old = old_text.replace("\n", "\r\n")
+                crlf_count = updated.count(crlf_old)
+                if crlf_count > 0:
+                    old_text = crlf_old
+                    new_text = new_text.replace("\r\n", "\n").replace("\n", "\r\n")
+                    count = crlf_count
             if count == 0:
                 return f"edit error ({label}): {prefix}old_text not found; use read() to inspect exact lines.", True
             if count > 1:
@@ -662,20 +769,40 @@ class ToolExecutor:
                     "provide more surrounding context so it is unique."
                 ), True
             idx = updated.find(old_text)
-            if first_span is None:
-                start_ln = updated[:idx].count("\n") + 1
-                first_span = (start_ln, start_ln + new_text.count("\n"))
-            updated = updated[:idx] + new_text + updated[idx + len(old_text) :]
+            old_end = idx + len(old_text)
+            new_end = idx + len(new_text)
+            delta = len(new_text) - len(old_text)
+            adjusted: list[tuple[int, int]] = []
+            for s, e in spans:
+                if e <= idx:
+                    adjusted.append((s, e))
+                elif s >= old_end:
+                    adjusted.append((s + delta, e + delta))
+                else:
+                    adjusted.append((min(s, idx), max(e + delta, new_end)))
+            adjusted.append((idx, new_end))
+            spans = adjusted
+            updated = updated[:idx] + new_text + updated[old_end:]
 
         out_bytes = updated.encode("utf-8")
         err_msg = self._write_bytes(path_str, out_bytes, target)
         if err_msg:
             return f"edit error ({label}): {err_msg}", True
 
+        line_spans: list[tuple[int, int]] = []
+        for s, e in spans:
+            start_ln = updated[:s].count("\n") + 1
+            end_pos = e - 1 if (e > s and updated[e - 1] == "\n") else e
+            end_ln = max(start_ln, updated[:end_pos].count("\n") + 1)
+            line_spans.append((start_ln, end_ln))
+
         if multi:
-            return f"Edited {label} atomically ({len(hunks)} edits, {len(out_bytes)} bytes).", False
-        start_ln, end_ln = first_span or (1, 1)
-        return f"Edited {label} atomically (lines {start_ln}-{end_ln}, {len(out_bytes)} bytes).", False
+            header = f"Edited {label} atomically ({len(hunks)} edits, {len(out_bytes)} bytes)."
+        else:
+            start_ln, end_ln = line_spans[0] if line_spans else (1, 1)
+            header = f"Edited {label} atomically (lines {start_ln}-{end_ln}, {len(out_bytes)} bytes)."
+        snippet = self._format_edit_snippet(updated, line_spans)
+        return (f"{header}\n{snippet}" if snippet else header), False
 
     def _exec_write_sync(self, path_str: str, content: str, host: str | None) -> tuple[str, bool]:
         if not path_str.strip():
@@ -723,6 +850,16 @@ class ToolExecutor:
         action = args.get("action")
         if action not in _TERMINAL_ACTIONS:
             return f"error: invalid action {action!r} (expected one of: {', '.join(_TERMINAL_ACTIONS)})", True
+        if action == "list":
+            items = sorted(self._terminals.items())
+            if not items:
+                return "(no active terminal sessions)", False
+            lines = []
+            for name, term in items:
+                code = term.exit_code()
+                state = "running" if code is None else f"exited with code {code}"
+                lines.append(f"- {name}: {state}")
+            return "\n".join(lines), False
         session = args.get("session")
         if not isinstance(session, str) or not session.strip():
             return "error: session must be a nonempty string", True
@@ -844,19 +981,25 @@ class ToolExecutor:
                     return parse_err or "error: invalid edit arguments", True
                 host = args.get("host")
                 async with self._path_lock(path_str, host):
-                    return await asyncio.to_thread(self._exec_edit_sync, path_str, hunks, host)
+                    out, is_err = await asyncio.to_thread(self._exec_edit_sync, path_str, hunks, host)
+                if not is_err:
+                    self._recent_bash.clear()
+                return out, is_err
             if name == "write":
                 path_str = str(args.get("path") or "")
                 if not path_str.strip():
                     return "error: empty path", True
                 host = args.get("host")
                 async with self._path_lock(path_str, host):
-                    return await asyncio.to_thread(
+                    out, is_err = await asyncio.to_thread(
                         self._exec_write_sync,
                         path_str,
                         str(args.get("content") or ""),
                         host,
                     )
+                if not is_err:
+                    self._recent_bash.clear()
+                return out, is_err
             if name == "bash":
                 return await self.exec_bash(
                     str(args.get("command") or ""),

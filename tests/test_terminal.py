@@ -58,8 +58,8 @@ async def wait_dead(pid, limit=3.0):
 def test_terminal_tool_is_declared():
     spec = next(t for t in MESH_TOOL_DEFS if t["name"] == "terminal")
     props = spec["parameters"]["properties"]
-    assert props["action"]["enum"] == ["start", "send", "poll", "stop"]
-    assert spec["parameters"]["required"] == ["action", "session"]
+    assert props["action"]["enum"] == ["start", "send", "poll", "list", "stop"]
+    assert spec["parameters"]["required"] == ["action"]
     assert {"command", "input", "timeout_s"} <= set(props)
 
 
