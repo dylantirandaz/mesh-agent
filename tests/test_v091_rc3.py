@@ -74,7 +74,7 @@ def test_rc3_preserves_rc1_subagent_schema_and_prompts_verbatim_and_drops_pruned
     sub_tool = next(t for t in MESH_TOOL_DEFS if t["name"] == "subagent")
     assert "Default mode='inspect' is read-only with bash, read, and search only" in sub_tool["description"]
     assert "or to independently audit your work before finishing." in sub_tool["description"]
-    assert "Optional mode='worker' grants bash, read, search, edit, and write" in sub_tool["description"]
+    assert "Optional mode='worker' grants bash, read, search, edit, write, and terminal" in sub_tool["description"]
     assert set(sub_tool["parameters"]["properties"].keys()) == {"prompt", "max_turns", "mode", "scope"}
     assert "resume" not in sub_tool["parameters"]["properties"]
 

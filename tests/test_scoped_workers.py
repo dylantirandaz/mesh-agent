@@ -75,7 +75,7 @@ def test_version_and_daybreak_public_diff_critic_check(tmp_path):
     assert "prefer 1 parallel discovery wave of `subagent` workers" in parent_p
     assert "read-only investigator and auditor subagent" in inspect_p
     assert "scope-fenced worker subagent assigned exclusively to scope `web01`" in worker_p
-    assert "`bash`, `read`, `search`, `edit`, and `write`" in worker_p
+    assert "`bash`, `read`, `search`, `edit`, `write`, and `terminal`" in worker_p
     assert "negative or boundary input check" in worker_p
 
     corpus = "\n".join([parent_p, inspect_p, worker_p, json.dumps(sub_def)]).lower()
@@ -474,7 +474,7 @@ async def test_worker_failure_still_rolls_up_telemetry_and_releases_scope_mutex(
                             None,
                             [
                                 {"id": "e1", "name": "edit", "arguments": {"path": str(target), "old_text": "port = 80", "new_text": "port = 443"}},
-                                {"id": "bad_term", "name": "terminal", "arguments": {"action": "list"}},
+                                {"id": "bad_sub", "name": "subagent", "arguments": {"prompt": "nested"}},
                             ],
                         )
                     if idx == 1:

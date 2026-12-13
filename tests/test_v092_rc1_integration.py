@@ -74,7 +74,7 @@ async def test_v092_rc1_workers_roll_up_diffs_and_reads_into_6plus2_blind_falsif
                     self.turn += 1
                     if idx == 1:
                         # Worker A on svc_a: edits app.py AND writes a local scratch probe script in $MESH_OUT_DIR.
-                        assert tool_names == {"bash", "read", "search", "edit", "write"}
+                        assert tool_names == {"bash", "read", "search", "edit", "write", "terminal"}
                         if self.turn == 1:
                             # Extract worker's isolated out_dir from system prompt.
                             sys_txt = history[0]["text"]
@@ -91,7 +91,7 @@ async def test_v092_rc1_workers_roll_up_diffs_and_reads_into_6plus2_blind_falsif
                         return _reply("Worker A patched svc_a/app.py", cost=0.002)
                     if idx == 2:
                         # Worker B on svc_b: reads cfg.ini, makes 0 edits.
-                        assert tool_names == {"bash", "read", "search", "edit", "write"}
+                        assert tool_names == {"bash", "read", "search", "edit", "write", "terminal"}
                         if self.turn == 1:
                             return _reply(None, [{"id": "wb_r", "name": "read", "arguments": {"path": str(cfg_b)}}], cost=0.002)
                         return _reply("Worker B inspected cfg.ini: no edits", cost=0.001)

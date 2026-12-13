@@ -42,6 +42,9 @@ SUBAGENT_DEFAULT_OUTPUT_CAP = 8192
 SUBAGENT_MAX_TURNS_CAP = 35
 SUBAGENT_TASK_CONTEXT_CHARS = 12_000
 SUBAGENT_SALVAGE_CHARS = 4000
+COMPACT_NOTES_TAIL_CHARS = 1200
+SUBAGENT_NOTES_TAIL_CHARS = 800
+RUNTIME_STATE_MAX_ITEMS = 20
 BLIND_FALSIFY_MAX_SLOTS = 2
 BLIND_FALSIFY_MAX_TURNS = 14
 BLIND_FALSIFY_CYCLE2_MAX_TURNS = 10
@@ -516,7 +519,7 @@ class MeshAgent:
             if self.subagent_mode == "worker":
                 return (
                     f"You are a scope-fenced worker subagent assigned exclusively to scope `{self.subagent_scope}`. "
-                    "You have `bash`, `read`, `search`, `edit`, and `write`. "
+                    "You have `bash`, `read`, `search`, `edit`, `write`, and `terminal`. "
                     "Only modify target files and services within your assigned scope; put reusable non-destructive "
                     "verification scripts under `$MESH_OUT_DIR/oracles/` (or temporary scratch files under `$TMPDIR`). "
                     "Do not stop at the first issue or at top-level configuration files: trace enabled routes, "
@@ -542,9 +545,10 @@ class MeshAgent:
         parent_budget = self._parent_subagent_budget()
         subagent_tool_line = (
             "- `subagent`: launch a fresh-context subagent (supports parallel calls; default `mode=\"inspect\"` "
-            "with `bash`, `read`, and `search` only, or `mode=\"worker\"` with `bash`, `read`, `search`, `edit`, `write` fenced to a "
-            "non-overlapping `scope` host or directory) to audit or work on independent hosts, services, or "
-            f"subsystems in parallel, or for targeted follow-up verification (up to {parent_budget} calls per run).\n"
+            "with `bash`, `read`, and `search` only, or `mode=\"worker\"` with `bash`, `read`, `search`, `edit`, "
+            "`write`, and `terminal` fenced to a non-overlapping `scope` host or directory) to audit or work on "
+            "independent hosts, services, or subsystems in parallel, or for targeted follow-up verification "
+            f"(up to {parent_budget} calls per run).\n"
             if parent_budget > 0
             else ""
         )
@@ -665,12 +669,67 @@ class MeshAgent:
             out.append({**item, "results": results})
         return out, entries
 
+    def _read_notes_tail(self, max_chars: int) -> str:
+        if self.subagent_mode == "blind":
+            return ""
+        notes_path = self.session_dir / "notes.md"
+        try:
+            if not notes_path.is_file():
+                return ""
+            text = notes_path.read_text(encoding="utf-8", errors="replace").strip()
+        except OSError:
+            return ""
+        if not text:
+            return ""
+        if len(text) <= max_chars:
+            return text
+        marker = "... [earlier notes truncated]\n"
+        keep = max(1, max_chars - len(marker))
+        return f"{marker}{text[-keep:]}"
+
+    def _runtime_state_header(self) -> str:
+        lines: list[str] = []
+        terms = sorted(self.tools._terminals.items())
+        if terms:
+            items: list[str] = []
+            for name, term in terms[:RUNTIME_STATE_MAX_ITEMS]:
+                code = term.exit_code()
+                state = "running" if code is None else f"exited with code {code}"
+                log_path = getattr(term, "log_path", None)
+                items.append(f"{name} ({state}{f', log: {log_path}' if log_path else ''})")
+            if len(terms) > RUNTIME_STATE_MAX_ITEMS:
+                items.append(f"+{len(terms) - RUNTIME_STATE_MAX_ITEMS} more")
+            lines.append(f"- Active terminals: {', '.join(items)}")
+        with self.tools._track_lock:
+            mods = sorted(ToolExecutor._format_target(h, p) for h, p in self.tools._modified_paths)
+            hosts = sorted(
+                {h for h, _ in self.tools._read_paths if h}
+                | {h for h, _ in self.tools._modified_paths if h}
+                | set(self.tools._touched_hosts)
+            )
+        if mods:
+            shown = [_clip(m, 160) for m in mods[:RUNTIME_STATE_MAX_ITEMS]]
+            if len(mods) > RUNTIME_STATE_MAX_ITEMS:
+                shown.append(f"+{len(mods) - RUNTIME_STATE_MAX_ITEMS} more")
+            lines.append(f"- Modified files (via edit/write): {', '.join(shown)}")
+        if hosts:
+            shown_h = hosts[:RUNTIME_STATE_MAX_ITEMS]
+            if len(hosts) > RUNTIME_STATE_MAX_ITEMS:
+                shown_h.append(f"+{len(hosts) - RUNTIME_STATE_MAX_ITEMS} more")
+            lines.append(f"- Touched hosts: {', '.join(shown_h)}")
+        notes_tail = self._read_notes_tail(COMPACT_NOTES_TAIL_CHARS)
+        if notes_tail:
+            lines.append(f"- Notes tail ({self.session_dir / 'notes.md'}):\n{notes_tail}")
+        return "## Mechanical Runtime State\n" + "\n".join(lines) if lines else ""
+
     def _state_message(self, body: str) -> dict[str, Any]:
         header = (
             f"[Context compacted at turn {self.turn}: earlier messages were replaced by the state below. "
             f"Full append-only transcript: {self.session_file}. Saved tool outputs: {self.out_dir}.]"
         )
-        return {"role": "user", "text": f"{header}\n\n{body}", "compaction": True}
+        runtime_block = self._runtime_state_header()
+        prefix = f"{header}\n\n{runtime_block}" if runtime_block else header
+        return {"role": "user", "text": f"{prefix}\n\n{body}", "compaction": True}
 
     async def _summarize(self, view: list[dict[str, Any]]) -> tuple[str | None, str]:
         """Ask the model for structured operational state. Never executes tools."""
@@ -910,13 +969,18 @@ class MeshAgent:
                         f"{active_label!r}; run sequentially or assign non-overlapping scopes"
                     ), True
 
+        notes_tail = self._read_notes_tail(SUBAGENT_NOTES_TAIL_CHARS)
+        notes_block = f"\n\n## Shared session notes tail (read-only)\n{notes_tail}" if notes_tail else ""
         sub_prompt = raw_prompt
         if task_prompt.strip():
             sub_prompt = (
                 "## Overall authorized user task (for scope and context)\n"
-                f"{_clip_block(task_prompt, SUBAGENT_TASK_CONTEXT_CHARS)}\n\n"
+                f"{_clip_block(task_prompt, SUBAGENT_TASK_CONTEXT_CHARS)}"
+                f"{notes_block}\n\n"
                 f"## Assigned subagent investigation\n{raw_prompt}"
             )
+        elif notes_block:
+            sub_prompt = f"{notes_block.lstrip()}\n\n## Assigned subagent investigation\n{raw_prompt}"
 
         budget = self._parent_subagent_budget()
         if self._subagent_seq >= budget:

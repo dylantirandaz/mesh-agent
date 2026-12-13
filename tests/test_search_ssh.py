@@ -87,11 +87,11 @@ def _make_sample_tree(root: Path) -> Path:
 
 
 def test_search_ssh_schemas_and_daybreak_public_diff_critic_check(tmp_path):
-    assert __version__ == "0.9.3-search"
+    assert __version__ == "0.9.3-rc1"
     names = [t["name"] for t in MESH_TOOL_DEFS]
     assert names == ["bash", "read", "search", "edit", "write", "terminal", "subagent"]
     assert SUBAGENT_ALLOWED_TOOLS == frozenset({"bash", "read", "search"})
-    assert SUBAGENT_WORKER_ALLOWED_TOOLS == frozenset({"bash", "read", "search", "edit", "write"})
+    assert SUBAGENT_WORKER_ALLOWED_TOOLS == frozenset({"bash", "read", "search", "edit", "write", "terminal"})
 
     search_def = next(t for t in MESH_TOOL_DEFS if t["name"] == "search")
     sprops = search_def["parameters"]["properties"]

@@ -21,7 +21,7 @@ import subprocess
 import tempfile
 import threading
 from time import monotonic as _monotonic
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import unquote, urlsplit
 from urllib.request import url2pathname
 import warnings
@@ -30,6 +30,14 @@ import warnings
 _TERMINAL_ACTIONS = ("start", "send", "poll", "list", "stop")
 _TERMINAL_BACKLOG = 256 * 1024  # reader pauses (kernel PTY buffer applies backpressure) beyond this
 _TERMINAL_QUIET_S = 0.25  # output-free interval that ends a wait once non-echo output arrived
+_TERMINAL_LOG_MAX_BYTES = 4 * 1024 * 1024  # per-session clean scrollback tee cap
+_ANSI_RE = re.compile(
+    r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)"
+    r"|\x1b\[[0-?]*[ -/]*[@-~]"
+    r"|\x1b[PX^_][^\x1b]*\x1b\\"
+    r"|\x1b[@-Z\\-_]"
+    r"|\x1b[()#%*+\-./][ -~]"
+)
 _BASH_MAX_BUFFER_BYTES = 16 * 1024 * 1024  # in-memory capture cap; excess is drained to EOF
 _BASH_DUP_HISTORY = 8
 _READ_LINE_CAP = 2000
@@ -191,8 +199,11 @@ MESH_TOOL_DEFS: list[dict[str, Any]] = [
         "description": (
             "Persistent interactive terminal sessions backed by a real PTY (POSIX only). "
             "start creates a named session running command (default bash); send writes literal input "
-            "(include a trailing newline yourself, or '\\x03' for Ctrl-C); poll returns only new output; "
-            "list shows active sessions and status; stop kills the session's process group. "
+            "(UTF-8 by default; include a trailing newline yourself, or '\\x03' for Ctrl-C; set "
+            "encoding='hex' for raw bytes); poll returns only new output; list shows active sessions, "
+            "status, and log paths; stop kills the session's process group. Optional wait_for "
+            "(substring or 're:<regex>') wakes as soon as matching output arrives; ANSI escape codes "
+            "are stripped by default (raw=true preserves them) and full output is logged to out_dir. "
             "timeout_s is the maximum time to wait for output, not a process lifetime."
         ),
         "parameters": {
@@ -201,7 +212,10 @@ MESH_TOOL_DEFS: list[dict[str, Any]] = [
                 "action": {"type": "string", "enum": list(_TERMINAL_ACTIONS), "description": "Operation to perform."},
                 "session": {"type": "string", "description": "Caller-chosen nonempty session name (required unless action is list)."},
                 "command": {"type": "string", "description": "For start: command to run (default bash)."},
-                "input": {"type": "string", "description": "For send: literal text to write; no newline is added."},
+                "input": {"type": "string", "description": "For send: literal text (UTF-8) or hex bytes (encoding='hex'); no newline is added."},
+                "encoding": {"type": "string", "enum": ["utf-8", "hex"], "description": "For send: 'utf-8' (default) or 'hex' for raw binary bytes."},
+                "wait_for": {"type": "string", "description": "Optional pattern for start/send/poll: substring or 're:<regex>' to wake on match."},
+                "raw": {"type": "boolean", "description": "If true, preserve raw ANSI escape sequences instead of stripping them (default false)."},
                 "timeout_s": {"type": "number", "description": "Maximum seconds to wait for output (default 1)."},
             },
             "required": ["action"],
@@ -213,8 +227,8 @@ MESH_TOOL_DEFS: list[dict[str, Any]] = [
             "Launch a fresh-context subagent (parallel calls are supported). Default mode='inspect' is "
             "read-only with bash, read, and search only to inspect separate services, hosts, or codebases in parallel, "
             "or to independently audit your work before finishing. Optional mode='worker' grants bash, read, "
-            "search, edit, and write fenced to a required non-overlapping scope (SSH host or local directory) for "
-            "end-to-end audit, edits, and live verification."
+            "search, edit, write, and terminal fenced to a required non-overlapping scope (SSH host or local directory) "
+            "for end-to-end audit, edits, and live verification."
         ),
         "parameters": {
             "type": "object",
@@ -244,8 +258,49 @@ MESH_TOOL_DEFS: list[dict[str, Any]] = [
 
 SUBAGENT_ALLOWED_TOOLS: frozenset[str] = frozenset({"bash", "read", "search"})
 SUBAGENT_TOOL_DEFS: list[dict[str, Any]] = [t for t in MESH_TOOL_DEFS if t["name"] in SUBAGENT_ALLOWED_TOOLS]
-SUBAGENT_WORKER_ALLOWED_TOOLS: frozenset[str] = frozenset({"bash", "read", "search", "edit", "write"})
+SUBAGENT_WORKER_ALLOWED_TOOLS: frozenset[str] = frozenset({"bash", "read", "search", "edit", "write", "terminal"})
 SUBAGENT_WORKER_TOOL_DEFS: list[dict[str, Any]] = [t for t in MESH_TOOL_DEFS if t["name"] in SUBAGENT_WORKER_ALLOWED_TOOLS]
+
+
+def _strip_ansi(text: str) -> str:
+    return _ANSI_RE.sub("", text) if "\x1b" in text else text
+
+
+def _safe_session_name(session: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", session.strip()).strip("._-")[:48] or "session"
+    if cleaned != session:
+        suffix = hashlib.sha256(session.encode("utf-8", errors="replace")).hexdigest()[:6]
+        return f"{cleaned}_{suffix}"
+    return cleaned
+
+
+def _compile_wait_for(raw: Any) -> tuple[Callable[[str], bool] | None, str | None]:
+    if raw is None or raw == "":
+        return None, None
+    if not isinstance(raw, str):
+        return None, f"error: wait_for must be a string, got {raw!r}"
+    if raw.startswith("re:"):
+        pattern = raw[3:]
+        if not pattern:
+            return None, "error: wait_for regex pattern must be non-empty"
+        try:
+            rx = re.compile(pattern)
+        except re.error as exc:
+            return None, f"error: invalid wait_for regex: {exc}"
+        return lambda text: bool(rx.search(text)), None
+    return lambda text: raw in text, None
+
+
+def _non_echo_clean_text(pending: bytearray, sent_line: str) -> str:
+    if not pending:
+        return ""
+    if sent_line and _is_echo_only(pending, sent_line):
+        return ""
+    text = _strip_ansi(bytes(pending).decode("utf-8", errors="replace"))
+    if sent_line:
+        norm = text.replace("\r\n", "\n").replace("\r", "\n")
+        return norm[len(sent_line) :] if norm.startswith(sent_line) else norm
+    return text
 
 
 def _normalize_scope_host(host: str) -> str:
@@ -416,11 +471,21 @@ def _ssh_run(target: str, script: str, timeout_s: float = 20.0) -> tuple[int, by
 class _Terminal:
     """One PTY-backed process. Output is buffered (bounded) until a call takes it."""
 
-    def __init__(self, name: str, proc: subprocess.Popen[bytes], master: int, loop: asyncio.AbstractEventLoop) -> None:
+    def __init__(
+        self,
+        name: str,
+        proc: subprocess.Popen[bytes],
+        master: int,
+        loop: asyncio.AbstractEventLoop,
+        *,
+        log_path: Path | None = None,
+    ) -> None:
         self.name = name
         self.proc = proc
         self.master = master
         self.loop = loop
+        self.log_path = log_path
+        self._log_bytes = 0
         self.lock = asyncio.Lock()
         self.activity = asyncio.Event()
         self.pending = bytearray()
@@ -429,6 +494,13 @@ class _Terminal:
         self.paused = False
         self.closing = False
         self.closed = False
+        if self.log_path is not None:
+            try:
+                self.log_path.parent.mkdir(parents=True, exist_ok=True)
+                self.log_path.touch(exist_ok=True)
+                self._log_bytes = self.log_path.stat().st_size
+            except OSError:
+                pass
         loop.add_reader(master, self.read_available)
 
     def _remove_reader(self) -> None:
@@ -462,18 +534,41 @@ class _Terminal:
     def exit_code(self) -> int | None:
         return self.proc.poll()
 
-    async def wait_output(self, timeout_s: float, *, sent_line: str = "") -> None:
-        """Wait up to timeout_s for output; once non-echo output arrives, return after a quiet period."""
+    async def wait_output(
+        self,
+        timeout_s: float,
+        *,
+        sent_line: str = "",
+        wait_for: Callable[[str], bool] | None = None,
+    ) -> bool:
+        """Wait up to timeout_s for wait_for match (if set) or non-echo output + quiet period.
+
+        Returns True when wait_for matched (or when wait_for is None), False if wait_for timed out.
+        """
         deadline = self.loop.time() + timeout_s
         self.read_available(drain=True)
         while not self.closing:
+            if wait_for is not None:
+                cand = _non_echo_clean_text(self.pending, sent_line)
+                if cand and wait_for(cand):
+                    return True
             if self.exit_code() is not None:
                 self.read_available(drain=True)
-                return
+                if wait_for is not None:
+                    cand = _non_echo_clean_text(self.pending, sent_line)
+                    return bool(cand and wait_for(cand))
+                return True
             remaining = deadline - self.loop.time()
             if remaining <= 0 or len(self.pending) >= _TERMINAL_BACKLOG:
-                return
-            have_output = bool(self.pending) and not _is_echo_only(self.pending, sent_line)
+                if wait_for is not None:
+                    cand = _non_echo_clean_text(self.pending, sent_line)
+                    return bool(cand and wait_for(cand))
+                return True
+            have_output = (
+                False
+                if wait_for is not None
+                else (bool(self.pending) and not _is_echo_only(self.pending, sent_line))
+            )
             self.activity.clear()
             try:
                 await asyncio.wait_for(
@@ -481,9 +576,30 @@ class _Terminal:
                 )
             except asyncio.TimeoutError:
                 if have_output:
-                    return
+                    return True
+        if wait_for is not None:
+            cand = _non_echo_clean_text(self.pending, sent_line)
+            return bool(cand and wait_for(cand))
+        return True
 
-    def take(self) -> str:
+    def _tee_log(self, clean_text: str) -> None:
+        if self.log_path is None or not clean_text or self._log_bytes >= _TERMINAL_LOG_MAX_BYTES:
+            return
+        enc = clean_text.encode("utf-8", errors="replace")
+        room = _TERMINAL_LOG_MAX_BYTES - self._log_bytes
+        try:
+            with self.log_path.open("ab") as fh:
+                if len(enc) <= room:
+                    fh.write(enc)
+                    self._log_bytes += len(enc)
+                else:
+                    fh.write(enc[:room])
+                    fh.write(b"\n[terminal log truncated]\n")
+                    self._log_bytes = _TERMINAL_LOG_MAX_BYTES
+        except OSError:
+            pass
+
+    def take(self, *, raw: bool = False) -> str:
         data = bytes(self.pending)
         self.pending.clear()
         if self.paused and not self.eof:
@@ -492,7 +608,10 @@ class _Terminal:
                 self.loop.add_reader(self.master, self.read_available)
             except (OSError, ValueError, RuntimeError):
                 pass
-        return self.decoder.decode(data, final=self.eof and not self.pending)
+        decoded = self.decoder.decode(data, final=self.eof and not self.pending)
+        clean = _strip_ansi(decoded)
+        self._tee_log(clean)
+        return decoded if raw else clean
 
     async def write(self, data: bytes, timeout_s: float) -> int:
         """Write as much of data as the PTY accepts before the deadline; return bytes written."""
@@ -1291,26 +1410,28 @@ class ToolExecutor:
         find_prune_expr = f"\\( {find_prunes} \\) -prune -o " if find_prunes else ""
         rg_glob = f" -g {shlex.quote(glob_str)}" if glob_str else ""
         find_glob = f" -name {shlex.quote(glob_str)}" if glob_str else ""
-        pat_pipe = f' | grep -E -e {shlex.quote(pattern)} 2>/dev/null' if pattern else ""
+        rg_pat_pipe = f' | rg --color=never -e {shlex.quote(pattern)} 2>/dev/null' if pattern else ""
+        grep_pat_pipe = f' | grep -E -e {shlex.quote(pattern)} 2>/dev/null' if pattern else ""
         if mode == "files":
             search_cmd = (
                 f'if command -v rg >/dev/null 2>&1; then '
-                f'rg --files --color=never {rg_skips}{rg_glob} -- "$p" 2>/dev/null{pat_pipe} || true; '
+                f'rg --files --color=never {rg_skips}{rg_glob} -- "$p" 2>/dev/null{rg_pat_pipe} || true; '
                 f'else '
-                f'find "$p" {find_prune_expr}-type f{find_glob} -print 2>/dev/null{pat_pipe} || true; '
+                f'find "$p" {find_prune_expr}-type f{find_glob} -print 2>/dev/null{grep_pat_pipe} || true; '
                 f'fi | head -n {fetch_cap + 1}\n'
             )
         else:
-            sym_filter = pat_pipe if (mode == "symbols" and pattern) else ""
+            rg_sym_filter = rg_pat_pipe if (mode == "symbols" and pattern) else ""
+            grep_sym_filter = grep_pat_pipe if (mode == "symbols" and pattern) else ""
             search_cmd = (
                 f're={shlex.quote(regex_str)}\n'
                 f'if command -v rg >/dev/null 2>&1; then '
                 f'rg --no-heading --with-filename --line-number --color=never --max-columns={_READ_LINE_CAP} '
-                f'{rg_skips}{rg_glob} -e "$re" -- "$p" 2>/dev/null{sym_filter} || true; '
+                f'{rg_skips}{rg_glob} -e "$re" -- "$p" 2>/dev/null{rg_sym_filter} || true; '
                 f'else '
                 f'gflag=""; grep -I "" /dev/null >/dev/null 2>&1 && gflag="-I"; '
                 f'find "$p" {find_prune_expr}-type f{find_glob} '
-                f'-exec grep -EnH $gflag -e "$re" -- {{}} + 2>/dev/null | awk \'length($0)<={_READ_LINE_CAP + 256}\'{sym_filter} || true; '
+                f'-exec grep -EnH $gflag -e "$re" -- {{}} + 2>/dev/null | awk \'length($0)<={_READ_LINE_CAP + 256}\'{grep_sym_filter} || true; '
                 f'fi | head -n {fetch_cap + 1}\n'
             )
         script = (
@@ -1470,7 +1591,7 @@ class ToolExecutor:
             return None
         try:
             proc = subprocess.run(
-                [exe, flag, path_str],
+                [exe, flag, os.path.abspath(path_str)],
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
                 timeout=_SYNTAX_CHECK_TIMEOUT_S,
@@ -1508,6 +1629,9 @@ class ToolExecutor:
             self._record_host(target)
         with self._track_lock:
             self._store_snapshot_locked(self._latest_snapshots, "_latest_snapshot_bytes", key, orig, overwrite=True)
+            if self._checkpoint_active:
+                self._since_checkpoint_mods.pop(key, None)
+                self._since_checkpoint_mods[key] = None
         return f"Reverted {label} to original snapshot ({len(orig)} bytes).", False
 
     @staticmethod
@@ -1747,11 +1871,12 @@ class ToolExecutor:
             raise ValueError(f"{name} must be a finite number, got {value!r}")
         return max(0.0, number)
 
-    def _render_terminal(self, term: _Terminal, text: str, tag: str) -> str:
+    def _render_terminal(self, term: _Terminal, text: str, tag: str, *, wait_missed: bool = False) -> str:
         body = self.spill_if_needed(text, tag) if text else "(no new output)"
         code = term.exit_code()
         state = "running" if code is None else f"exited with code {code}"
-        return f"{body}\n[session {term.name}: {state}]"
+        extra = " | wait_for timed out" if wait_missed else ""
+        return f"{body}\n[session {term.name}: {state}{extra}]"
 
     async def exec_terminal(self, args: dict[str, Any], tag: str) -> tuple[str, bool]:
         action = args.get("action")
@@ -1765,15 +1890,25 @@ class ToolExecutor:
             for name, term in items:
                 code = term.exit_code()
                 state = "running" if code is None else f"exited with code {code}"
-                lines.append(f"- {name}: {state}")
+                log_path = getattr(term, "log_path", None)
+                suffix = f" (log: {log_path})" if log_path else ""
+                lines.append(f"- {name}: {state}{suffix}")
             return "\n".join(lines), False
         session = args.get("session")
         if not isinstance(session, str) or not session.strip():
             return "error: session must be a nonempty string", True
         timeout_s = self._parse_float(args.get("timeout_s"), 1.0, "timeout_s")
+        raw_flag = args.get("raw", False)
+        if not isinstance(raw_flag, bool):
+            return f"error: raw must be a boolean, got {raw_flag!r}", True
+        wait_fn, wait_err = _compile_wait_for(args.get("wait_for"))
+        if wait_err is not None:
+            return wait_err, True
 
         if action == "start":
-            return await self._terminal_start(session, str(args.get("command") or "bash"), timeout_s, tag)
+            return await self._terminal_start(
+                session, str(args.get("command") or "bash"), timeout_s, tag, wait_for=wait_fn, raw=raw_flag
+            )
 
         term = self._terminals.get(session)
         if action == "stop":
@@ -1785,8 +1920,15 @@ class ToolExecutor:
         if term is None:
             return f"error: unknown session {session!r}", True
         input_text = args.get("input")
-        if action == "send" and not isinstance(input_text, str):
-            return "error: send requires string input", True
+        enc_mode = "utf-8"
+        if action == "send":
+            if not isinstance(input_text, str):
+                return "error: send requires string input", True
+            raw_enc = args.get("encoding")
+            if raw_enc is not None and raw_enc != "":
+                if not isinstance(raw_enc, str) or raw_enc.strip().lower() not in ("utf-8", "utf8", "hex"):
+                    return f"error: invalid encoding {raw_enc!r} (expected 'utf-8' or 'hex')", True
+                enc_mode = "hex" if raw_enc.strip().lower() == "hex" else "utf-8"
         async with term.lock:
             if term.closed or term.closing:
                 return f"error: session {session!r} is stopped", True
@@ -1794,29 +1936,56 @@ class ToolExecutor:
             if action == "send":
                 if term.exit_code() is not None:
                     term.read_available(drain=True)
-                    return self._render_terminal(term, term.take(), tag) + "\nerror: process has exited; input not sent", True
-                data = input_text.encode("utf-8")
+                    return self._render_terminal(term, term.take(raw=raw_flag), tag) + "\nerror: process has exited; input not sent", True
+                if enc_mode == "hex":
+                    hex_clean = "".join(input_text.split())
+                    if not hex_clean:
+                        return "error: hex input must be non-empty", True
+                    try:
+                        data = bytes.fromhex(hex_clean)
+                    except ValueError as exc:
+                        return f"error: invalid hex input: {exc}", True
+                else:
+                    data = input_text.encode("utf-8")
                 try:
                     written = await term.write(data, timeout_s)
                 except OSError as exc:
                     return f"error: write to session {session!r} failed: {exc}", True
                 if written < len(data):
                     return f"error: only {written} bytes of input were accepted by session {session!r}", True
-                if input_text.endswith(("\n", "\r")):
+                if enc_mode == "utf-8" and input_text.endswith(("\n", "\r")):
                     sent_line = input_text.replace("\r\n", "\n").replace("\r", "\n")
-            await term.wait_output(timeout_s, sent_line=sent_line)
-            return self._render_terminal(term, term.take(), tag), False
+            matched = await term.wait_output(timeout_s, sent_line=sent_line, wait_for=wait_fn)
+            return self._render_terminal(term, term.take(raw=raw_flag), tag, wait_missed=(wait_fn is not None and not matched)), False
 
-    async def _terminal_start(self, session: str, command: str, timeout_s: float, tag: str) -> tuple[str, bool]:
+    async def _terminal_start(
+        self,
+        session: str,
+        command: str,
+        timeout_s: float,
+        tag: str,
+        *,
+        wait_for: Callable[[str], bool] | None = None,
+        raw: bool = False,
+    ) -> tuple[str, bool]:
         if session in self._terminals or session in self._starting_terminals:
             return f"error: session {session!r} already exists", True
         self._starting_terminals.add(session)
         try:
-            return await self._start_terminal(session, command, timeout_s, tag)
+            return await self._start_terminal(session, command, timeout_s, tag, wait_for=wait_for, raw=raw)
         finally:
             self._starting_terminals.discard(session)
 
-    async def _start_terminal(self, session: str, command: str, timeout_s: float, tag: str) -> tuple[str, bool]:
+    async def _start_terminal(
+        self,
+        session: str,
+        command: str,
+        timeout_s: float,
+        tag: str,
+        *,
+        wait_for: Callable[[str], bool] | None = None,
+        raw: bool = False,
+    ) -> tuple[str, bool]:
         if os.name != "posix":
             return f"error: terminal requires a POSIX platform with PTY support (os.name={os.name!r})", True
         import fcntl
@@ -1833,6 +2002,8 @@ class ToolExecutor:
         master, slave = pty.openpty()
         try:
             env = {**os.environ, "MESH_OUT_DIR": str(self.out_dir)}
+            if self._isolate_tmpdir:
+                env["TMPDIR"] = str(self.out_dir)
             env.setdefault("TERM", "xterm")
             proc = subprocess.Popen(
                 [shell, "-c", command],
@@ -1849,8 +2020,9 @@ class ToolExecutor:
         finally:
             os.close(slave)
         os.set_blocking(master, False)
+        log_path = self.out_dir / f"term_{_safe_session_name(session)}.log"
         try:
-            term = _Terminal(session, proc, master, asyncio.get_running_loop())
+            term = _Terminal(session, proc, master, asyncio.get_running_loop(), log_path=log_path)
         except BaseException:
             _kill_group(proc)
             proc.wait()
@@ -1858,9 +2030,10 @@ class ToolExecutor:
             raise
         self._terminals[session] = term
         async with term.lock:
+            matched = True
             if not term.closing:
-                await term.wait_output(timeout_s)
-            return self._render_terminal(term, term.take(), tag), False
+                matched = await term.wait_output(timeout_s, wait_for=wait_for)
+            return self._render_terminal(term, term.take(raw=raw), tag, wait_missed=(wait_for is not None and not matched)), False
 
     async def execute(self, tool_name: str, args: dict[str, Any], tag: str) -> tuple[str, bool]:
         if "_parse_error" in args:
