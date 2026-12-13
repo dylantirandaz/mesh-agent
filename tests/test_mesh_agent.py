@@ -2039,8 +2039,8 @@ def test_parent_cancel_propagates_to_forked_subagent_llms():
 # ----- v0.9.0-rc1 tests ---------------------------------------------------------------------
 
 
-def test_version_is_092_rc2():
-    assert __version__ == "0.9.2-rc2"
+def test_version_is_093_term():
+    assert __version__ == "0.9.3-term"
 
 
 async def test_no_pre_exit_skeptic_on_long_run(tmp_path, monkeypatch):
