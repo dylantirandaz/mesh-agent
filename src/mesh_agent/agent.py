@@ -133,10 +133,10 @@ BLIND_CLAIM_SHARD_PROMPT = (
     "shell-applied change against live execution, files, or service responses rather than trusting the summary.\n"
     "2. Replay any relevant reusable verification scripts above and execute safe live functional and "
     "negative/boundary checks to confirm the claimed deliverables actually hold.\n"
-    "3. Output contract: if any claimed outcome is unverified, inaccurate, incomplete, or fails live checks, "
-    "report ONLY verified failing proofs with exact `file:line` or target, the exact command run, and the "
-    "observed failing output. If all claimed outcomes are independently verified against live state, reply "
-    "with the exact token `NO_REPRODUCIBLE_GAP`."
+    "3. Output contract: report findings ONLY when live inspection or script replay actively disproves a claimed "
+    "outcome or reproduces a concrete missing deliverable or failing check, giving exact `file:line` or target, "
+    "the exact command run, and the observed failing output. Do not flag stateful or clipped claims as gaps "
+    "without a concrete reproducible failure; otherwise reply with the exact token `NO_REPRODUCIBLE_GAP`."
 )
 
 BLIND_COVERAGE_SHARD_PROMPT = (

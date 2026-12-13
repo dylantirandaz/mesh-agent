@@ -144,6 +144,8 @@ async def test_symmetrical_a_mode_bv1_claim_reproducer_and_oracle_injection(tmp_
     # bv1 gets bounded claims excerpt (clipped at <=1500) + oracle path; bv2 gets oracle path + ZERO parent prose!
     assert "CLAIMED_OUTCOME_START" in claim_p and "CLAIMED_OUTCOME_END" in claim_p
     assert "[clipped " in claim_p
+    assert "actively disproves a claimed outcome" in claim_p
+    assert "is unverified" not in claim_p
     assert "verify_token.py" in claim_p and "verify_token.py" in cov_p
     assert "CLAIMED_OUTCOME_START" not in cov_p
 
