@@ -66,6 +66,13 @@ SUBAGENT_WRAPUP_PROMPT = (
     "versus could not check."
 )
 
+BLIND_WRAPUP_PROMPT = (
+    "Turn limit reached. Do not call tools. If you reproduced a concrete failing gap or regression "
+    "during this verification, reply concisely with ONLY the verified failing proofs (`file:line`, "
+    "exact command, observed failing output). Otherwise reply with the exact token "
+    f"`{BLIND_CLEAN_TOKEN}`."
+)
+
 BLIND_DIFF_SHARD_PROMPT = (
     "## Overall authorized user task (for scope and context)\n"
     "{task_prompt}\n\n"
@@ -121,15 +128,51 @@ def _blind_falsify_enabled(explicit: bool | None = None) -> bool:
     return True
 
 
+_BLIND_LABEL_RE = re.compile(r"^(?:final\s+)?(?:verdict|status|result)\s*:\s*", re.IGNORECASE)
+_BLIND_NEG_END_RE = re.compile(
+    r"\b(?:not|cannot|can't|couldn't|won't|don't|unable|never|neither|nor|refuse|refusing)\b(?:\s+\w+){0,3}\s*[:,-]*$",
+    re.IGNORECASE,
+)
+
+
 def _is_clean_blind_verdict(text: str) -> bool:
     stripped = text.strip()
     if not stripped:
         return True
     trim = "`*_.:;!? \t\r\n"
-    if stripped.strip(trim) == BLIND_CLEAN_TOKEN:
+    raw_lines = [ln.strip() for ln in stripped.splitlines() if ln.strip()]
+    if not raw_lines:
         return True
-    lines = [ln.strip(trim) for ln in stripped.splitlines() if ln.strip()]
-    return bool(lines) and lines[-1] == BLIND_CLEAN_TOKEN and len(stripped) < 400
+    last = _BLIND_LABEL_RE.sub("", raw_lines[-1].strip(trim)).strip(trim)
+    if last != BLIND_CLEAN_TOKEN:
+        return False
+    if len(raw_lines) >= 2:
+        prev = raw_lines[-2]
+        if not prev.endswith((".", "!", "?")) and _BLIND_NEG_END_RE.search(prev):
+            return False
+    return True
+
+
+def _select_round_robin_paths(keys: list[tuple[str, str]], limit: int) -> list[tuple[str, str]]:
+    if len(keys) <= limit:
+        return list(keys)
+    by_host: dict[str, list[tuple[str, str]]] = {}
+    for host, path in keys:
+        by_host.setdefault(host, []).append((host, path))
+    selected: list[tuple[str, str]] = []
+    idx = 0
+    while len(selected) < limit:
+        progressed = False
+        for group in by_host.values():
+            if idx < len(group):
+                selected.append(group[idx])
+                progressed = True
+                if len(selected) >= limit:
+                    break
+        if not progressed:
+            break
+        idx += 1
+    return selected
 
 
 def _resolve_subagent_output_cap(explicit: int | None, fallback: int) -> int:
@@ -361,6 +404,15 @@ class MeshAgent:
 
     def system_prompt(self) -> str:
         if self.depth > 0:
+            if self.subagent_mode == "blind":
+                return (
+                    "You are an independent read-only verifier subagent (`bash` and `read` only). "
+                    "Do not modify files, restart services, or alter system state. "
+                    "Run concise read-only code inspections and safe live functional or negative/boundary checks. "
+                    "Reply ONLY with verified reproducible failing proofs (`file:line`, exact command, observed output) "
+                    f"or the exact token `{BLIND_CLEAN_TOKEN}` if no reproducible gap is found.\n"
+                    f"Tool outputs over {self.output_cap} bytes are saved under {self.out_dir}; inspect them with `read`."
+                )
             if self.subagent_mode == "worker":
                 return (
                     f"You are a scope-fenced worker subagent assigned exclusively to scope `{self.subagent_scope}`. "
@@ -852,7 +904,8 @@ class MeshAgent:
         """Run one final tool-disabled synthesis turn on the hot KV cache when a subagent hits max_turns."""
         if stop_event.is_set():
             return False
-        wrap_user = {"role": "user", "text": SUBAGENT_WRAPUP_PROMPT}
+        wrap_prompt = BLIND_WRAPUP_PROMPT if self.subagent_mode == "blind" else SUBAGENT_WRAPUP_PROMPT
+        wrap_user = {"role": "user", "text": wrap_prompt}
         wrap_history = [*history, wrap_user]
         self.turn += 1
         try:
@@ -912,6 +965,7 @@ class MeshAgent:
                 allowed_tools=SUBAGENT_ALLOWED_TOOLS,
                 max_subagents=0,
                 file_locks=self.tools._file_locks,
+                subagent_mode="blind",
                 isolate_tmpdir=True,
             )
             try:
@@ -939,7 +993,8 @@ class MeshAgent:
             read_keys = list(self.tools._read_paths)
         mod_set = set(mod_keys)
         mod_labels = [ToolExecutor._format_target(*k) for k in mod_keys]
-        read_only_labels = [ToolExecutor._format_target(*k) for k in read_keys if k not in mod_set][:BLIND_FALSIFY_READ_CAP]
+        read_only_keys = _select_round_robin_paths([k for k in read_keys if k not in mod_set], BLIND_FALSIFY_READ_CAP)
+        read_only_labels = [ToolExecutor._format_target(*k) for k in read_only_keys]
         mod_str = ", ".join(_clip(x, 160) for x in mod_labels) if mod_labels else "none (bash-only edits are not tracked)"
         read_str = ", ".join(_clip(x, 160) for x in read_only_labels) if read_only_labels else "none"
 

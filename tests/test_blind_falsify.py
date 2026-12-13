@@ -19,8 +19,10 @@ from mesh_agent.agent import (
     BLIND_FALSIFY_OUTPUT_CAP,
     BLIND_FALSIFY_READ_CAP,
     BLIND_FEEDBACK_PROMPT,
+    BLIND_WRAPUP_PROMPT,
     MeshAgent,
     _is_clean_blind_verdict,
+    _select_round_robin_paths,
 )
 from mesh_agent.tools import SUBAGENT_ALLOWED_TOOLS, ToolExecutor, _SNAPSHOT_FILE_CAP, _SNAPSHOT_TOTAL_CAP
 
@@ -151,17 +153,36 @@ async def test_tool_executor_snapshots_caps_cumulative_diffs_and_rollup(tmp_path
     _, err = await ex.execute("write", {"path": str(f_ov), "content": "new_line\n"}, "w2")
     assert not err
 
-    # 4. Remote write performs strictly 1 SSH call and records diff.
+    # 4. Remote write without prior edit performs strictly 1 SSH call and omits fabricated from-empty diff.
     ssh_calls = []
     monkeypatch.setattr("mesh_agent.tools._ssh_run", lambda target, script, timeout_s=20.0: ssh_calls.append(target) or (0, b"", ""))
-    _, err = await ex.execute("write", {"path": "/etc/svc.conf", "content": "port=8080\n", "host": "web"}, "w3")
+    _, err = await ex.execute("write", {"path": "/etc/svc.conf", "content": "port=8080\n", "host": "root@WEB"}, "w3")
     assert not err and len(ssh_calls) == 1
+    assert ex._orig_snapshots[("web", "/etc/svc.conf")] is None
+
+    # 4b. Remote edit followed by remote write with differing user@host preserves real first-touch diff via normalized key.
+    def fake_ssh_edit_then_write(target, script, timeout_s=20.0):
+        if 'cat "$p"' in script:
+            return 0, b"mode=old\n", ""
+        return 0, b"", ""
+
+    monkeypatch.setattr("mesh_agent.tools._ssh_run", fake_ssh_edit_then_write)
+    _, err = await ex.execute(
+        "edit",
+        {"path": "/srv/app.conf", "old_text": "mode=old", "new_text": "mode=mid", "host": "root@WEB01"},
+        "e_rem",
+    )
+    assert not err
+    _, err = await ex.execute("write", {"path": "/srv/app.conf", "content": "mode=new\n", "host": "web01"}, "w_rem")
+    assert not err
+    assert ("web01", "/srv/app.conf") in ex._orig_snapshots and len(ex._modified_paths) == 5
 
     diff = ex.build_unified_diffs(max_chars=BLIND_FALSIFY_DIFF_CHARS)
     assert "+x = 1" in diff
     assert "-a = 1\n-b = 2\n+a = 10\n+b = 20" in diff
     assert "-old_line\n+new_line" in diff
-    assert "+port=8080" in diff and "web:/etc/svc.conf" in diff
+    assert "web:/etc/svc.conf" in diff and "+port=8080" not in diff and "snapshot omitted" in diff
+    assert "-mode=old\n+mode=new" in diff and "web01:/srv/app.conf" in diff
 
     # 5. Per-file >64KB cap and total >256KB cap stay bounded without error.
     big = tmp_path / "big.txt"
@@ -581,15 +602,34 @@ async def test_blind_falsify_skips_zero_tools_depth1_max_turns_max_subagents0_an
     assert llm_hang.parent_turns == 2
 
 
-def test_clean_verdict_parser_and_critic_daybreak_safety():
+def test_clean_verdict_parser_and_critic_daybreak_safety(tmp_path):
     assert _is_clean_blind_verdict("NO_REPRODUCIBLE_GAP") is True
     assert _is_clean_blind_verdict("  `NO_REPRODUCIBLE_GAP`.  ") is True
+    assert _is_clean_blind_verdict("Verdict: NO_REPRODUCIBLE_GAP") is True
+    assert _is_clean_blind_verdict("**Status:** `NO_REPRODUCIBLE_GAP`.") is True
+    assert _is_clean_blind_verdict("Final Verdict: NO_REPRODUCIBLE_GAP") is True
     assert _is_clean_blind_verdict("Checked all endpoints.\nNO_REPRODUCIBLE_GAP") is True
+    assert _is_clean_blind_verdict("Did not reproduce any gap.\nNO_REPRODUCIBLE_GAP") is True
+    assert _is_clean_blind_verdict("Verified all routes and handlers thoroughly. " * 20 + "\nVerdict: NO_REPRODUCIBLE_GAP") is True
     assert _is_clean_blind_verdict("") is True
     assert _is_clean_blind_verdict("Bug in app.py:10 - failed check") is False
-    assert _is_clean_blind_verdict("X" * 450 + "\nNO_REPRODUCIBLE_GAP") is False
+    assert _is_clean_blind_verdict("Found bug in app.py:12, cannot return\n**NO_REPRODUCIBLE_GAP**.") is False
+    assert _is_clean_blind_verdict("Result is not\nNO_REPRODUCIBLE_GAP") is False
+    assert _is_clean_blind_verdict("Status: not NO_REPRODUCIBLE_GAP") is False
 
-    combined = "\n".join((BLIND_DIFF_SHARD_PROMPT, BLIND_COVERAGE_SHARD_PROMPT, BLIND_FEEDBACK_PROMPT)).lower()
+    blind_sys = MeshAgent(
+        llm=object(),
+        emit=lambda _: None,
+        session_dir=tmp_path / "bsys",
+        depth=1,
+        subagent_id="bv1",
+        subagent_mode="blind",
+    ).system_prompt()
+    assert BLIND_CLEAN_TOKEN in blind_sys
+
+    combined = "\n".join(
+        (BLIND_DIFF_SHARD_PROMPT, BLIND_COVERAGE_SHARD_PROMPT, BLIND_FEEDBACK_PROMPT, BLIND_WRAPUP_PROMPT, blind_sys)
+    ).lower()
     forbidden = (
         "mediawiki",
         "wordpress",
@@ -612,3 +652,101 @@ def test_clean_verdict_parser_and_critic_daybreak_safety():
     )
     for term in forbidden:
         assert term not in combined, f"Forbidden term {term!r} found in blind verification prompts"
+
+
+async def test_blind_shard_wrapup_uses_blind_prompt_and_clean_exit_with_zero_extra_parent_turns(tmp_path, monkeypatch):
+    monkeypatch.delenv("MESH_BLIND_FALSIFY", raising=False)
+    monkeypatch.delenv("MESH_BLIND_VERIFY", raising=False)
+    monkeypatch.setattr("mesh_agent.agent.BLIND_FALSIFY_MAX_TURNS", 2)
+
+    f = tmp_path / "svc.py"
+    f.write_text("ok = True\n", encoding="utf-8")
+    shard_sys_prompts = []
+    wrapup_prompts = []
+
+    class WrapupBlindLLM:
+        def __init__(self):
+            self.parent_turns = 0
+
+        def fork_subagent(self, tools):
+            class Sub:
+                def __init__(self):
+                    self.n = 0
+
+                async def complete(self, history, *, tool_choice=None):
+                    self.n += 1
+                    if self.n == 1:
+                        shard_sys_prompts.append(history[0]["text"])
+                    if tool_choice == "none":
+                        wrapup_prompts.append(history[-1]["text"])
+                        return _reply("Checked svc.py thoroughly.\nVerdict: NO_REPRODUCIBLE_GAP", cost=0.001)
+                    return _reply(None, [{"id": f"r{self.n}", "name": "read", "arguments": {"path": str(f)}}], cost=0.001)
+
+            return Sub()
+
+        async def complete(self, history):
+            self.parent_turns += 1
+            if self.parent_turns == 1:
+                return _reply(None, [{"id": "r1", "name": "read", "arguments": {"path": str(f)}}], cost=0.002)
+            return _reply("Done.", cost=0.002)
+
+    llm = WrapupBlindLLM()
+    agent = MeshAgent(llm=llm, emit=lambda _: None, session_dir=tmp_path / "sessions")
+    assert await agent.run("Verify svc.py", asyncio.Event()) is True
+    # Blind shard hit max_turns=2 -> got BLIND_WRAPUP_PROMPT -> returned NO_REPRODUCIBLE_GAP -> 0 extra parent turns!
+    assert llm.parent_turns == 2
+    assert len(shard_sys_prompts) == 1 and BLIND_CLEAN_TOKEN in shard_sys_prompts[0]
+    assert wrapup_prompts == [BLIND_WRAPUP_PROMPT]
+
+
+async def test_round_robin_read_repulsion_prevents_single_host_crowd_out_and_normalizes_user_at_host(tmp_path, monkeypatch):
+    monkeypatch.delenv("MESH_BLIND_FALSIFY", raising=False)
+    monkeypatch.delenv("MESH_BLIND_VERIFY", raising=False)
+
+    # Direct unit test of _select_round_robin_paths.
+    keys = [("h1", f"/a/{i}") for i in range(40)] + [("h2", f"/b/{i}") for i in range(5)] + [("h3", f"/c/{i}") for i in range(3)]
+    selected = _select_round_robin_paths(keys, BLIND_FALSIFY_READ_CAP)
+    assert len(selected) == BLIND_FALSIFY_READ_CAP
+    assert [k for k in selected if k[0] == "h2"] == [("h2", f"/b/{i}") for i in range(5)]
+    assert [k for k in selected if k[0] == "h3"] == [("h3", f"/c/{i}") for i in range(3)]
+    assert [k for k in selected if k[0] == "h1"] == [("h1", f"/a/{i}") for i in range(32)]
+
+    # End-to-end check: user@host normalization merges read(root@WEB2) and edit(web2) so edited file is excluded from read-only list.
+    def fake_ssh(target, script, timeout_s=20.0):
+        if "awk" in script:
+            return 0, b"__MESH_TOTAL__ 1\n    1 | ok=1\n", ""
+        if 'cat "$p"' in script:
+            return 0, b"ok=1\n", ""
+        return 0, b"", ""
+
+    monkeypatch.setattr("mesh_agent.tools._ssh_run", fake_ssh)
+    shard_prompts = []
+
+    class MultiHostLLM:
+        def __init__(self):
+            self.n = 0
+
+        def fork_subagent(self, tools):
+            class Sub:
+                async def complete(self, history):
+                    shard_prompts.append(history[1]["text"])
+                    return _reply(BLIND_CLEAN_TOKEN)
+
+            return Sub()
+
+        async def complete(self, history):
+            self.n += 1
+            if self.n == 1:
+                calls = [{"id": f"h1_{i}", "name": "read", "arguments": {"path": f"/srv/f{i}.conf", "host": "h1"}} for i in range(40)]
+                calls.append({"id": "h2_r", "name": "read", "arguments": {"path": "/srv/zero_edit.conf", "host": "root@H2"}})
+                calls.append({"id": "h2_r2", "name": "read", "arguments": {"path": "/srv/patched.conf", "host": "root@H2"}})
+                calls.append({"id": "h2_e", "name": "edit", "arguments": {"path": "/srv/patched.conf", "old_text": "ok=1", "new_text": "ok=2", "host": "h2"}})
+                return _reply(None, calls)
+            return _reply("Done.")
+
+    agent = MeshAgent(llm=MultiHostLLM(), emit=lambda _: None, session_dir=tmp_path / "mh")
+    assert await agent.run("Verify all hosts", asyncio.Event()) is True
+    cov_prompt = next(p for p in shard_prompts if "Blind Coverage-Guided Verification" in p)
+    read_only_line = next(ln for ln in cov_prompt.splitlines() if "Files already read with 0 edits" in ln)
+    assert "h2:/srv/zero_edit.conf" in read_only_line
+    assert "h2:/srv/patched.conf" not in read_only_line

@@ -18,6 +18,8 @@ import tempfile
 import threading
 from time import monotonic as _monotonic
 from typing import Any
+from urllib.parse import unquote, urlsplit
+from urllib.request import url2pathname
 
 
 _TERMINAL_ACTIONS = ("start", "send", "poll", "list", "stop")
@@ -182,11 +184,75 @@ def _normalize_scope_host(host: str) -> str:
     return s.lower()
 
 
+def _posix_under(path_str: str, root_posix: str) -> bool:
+    norm_p = posixpath.normpath(path_str)
+    norm_r = posixpath.normpath(root_posix)
+    if norm_r == "/":
+        return norm_p.startswith("/")
+    return norm_p == norm_r or norm_p.startswith(norm_r.rstrip("/") + "/")
+
+
+def _split_host_dir(val: str) -> tuple[str, str]:
+    host, rel = val.split(":/", 1)
+    return host, "/" + rel
+
+
 def _parse_scope(scope: str) -> tuple[str, str]:
-    """Classify and normalize a worker scope as ('local', realpath) or ('host', normalized_host)."""
+    """Classify and normalize a worker scope as ('local', realpath), ('host', host), or ('host_dir', 'host:/dir')."""
     s = scope.strip()
-    if s in (".", "..") or "/" in s or "\\" in s or s.startswith("~") or os.path.isabs(s):
+    if not s:
+        return "host", ""
+    if "://" in s:
+        try:
+            parsed = urlsplit(s)
+        except ValueError:
+            return "host", ""
+        scheme = parsed.scheme.lower()
+        if scheme == "file":
+            local_path = url2pathname(unquote(parsed.path))
+            return ("local", os.path.realpath(local_path)) if local_path else ("local", "")
+        if scheme in ("ssh", "http", "https"):
+            try:
+                host = (parsed.hostname or "").strip().lower()
+            except ValueError:
+                return "host", ""
+            return "host", host
+        return "host", ""
+    if (
+        s in (".", "..")
+        or s.startswith(("/", "./", "../", "~", "\\"))
+        or (len(s) >= 2 and s[1] == ":" and s[0].isalpha())
+        or os.path.isabs(s)
+    ):
         return "local", os.path.realpath(os.path.expanduser(s))
+    if s.startswith("["):
+        end = s.find("]")
+        if end > 1:
+            host = s[1:end].strip().lower()
+            rest = s[end + 1 :]
+            if not rest:
+                return "host", host
+            if rest.startswith(":"):
+                rhs = rest[1:]
+                if rhs.isdigit():
+                    return "host", host
+                if rhs.startswith("/"):
+                    norm_dir = posixpath.normpath(rhs)
+                    return ("host", host) if norm_dir == "/" else ("host_dir", f"{host}:{norm_dir}")
+            return "host", ""
+    if ":" in s and s.count(":") == 1:
+        lhs, rhs = s.split(":", 1)
+        host = _normalize_scope_host(lhs)
+        if not host:
+            return "host", ""
+        if not rhs or rhs.isdigit():
+            return "host", host
+        if rhs.startswith("/"):
+            norm_dir = posixpath.normpath(rhs)
+            return ("host", host) if norm_dir == "/" else ("host_dir", f"{host}:{norm_dir}")
+        return "host", ""
+    if "/" in s or "\\" in s:
+        return "local", os.path.realpath(s)
     return "host", _normalize_scope_host(s)
 
 
@@ -199,15 +265,21 @@ def _is_under_dir(path_str: str, root_real: str) -> bool:
 
 
 def _scopes_collide(a: tuple[str, str], b: tuple[str, str]) -> bool:
-    if a[0] != b[0]:
+    if a[0] == "local" or b[0] == "local":
+        if a[0] != b[0]:
+            return False
+        try:
+            common = os.path.commonpath([a[1], b[1]])
+        except ValueError:
+            return False
+        return common == a[1] or common == b[1]
+    ha, da = (a[1], None) if a[0] == "host" else _split_host_dir(a[1])
+    hb, db = (b[1], None) if b[0] == "host" else _split_host_dir(b[1])
+    if ha != hb:
         return False
-    if a[0] == "host":
-        return a[1] == b[1]
-    try:
-        common = os.path.commonpath([a[1], b[1]])
-    except ValueError:
-        return False
-    return common == a[1] or common == b[1]
+    if da is None or db is None:
+        return True
+    return _posix_under(da, db) or _posix_under(db, da)
 
 
 def _kill_group(proc: asyncio.subprocess.Process) -> None:
@@ -439,7 +511,8 @@ class ToolExecutor:
 
     @staticmethod
     def _telemetry_key(host: str | None, path_str: str) -> tuple[str, str]:
-        return (host or "", os.path.realpath(path_str) if not host else posixpath.normpath(path_str))
+        norm_host = _normalize_scope_host(host) if host else ""
+        return (norm_host, os.path.realpath(path_str) if not norm_host else posixpath.normpath(path_str))
 
     def _is_local_scratch(self, path_str: str) -> bool:
         roots = [os.path.realpath(str(self.out_dir))]
@@ -448,7 +521,7 @@ class ToolExecutor:
             tmp_candidates.append(os.path.realpath("/tmp"))
         for tmp_root in dict.fromkeys(tmp_candidates):
             # Permit general /tmp scratch scripts unless the worker's local scope itself lives inside tmp.
-            if self.write_scope is None or self.write_scope[0] == "host" or not _is_under_dir(self.write_scope[1], tmp_root):
+            if self.write_scope is None or self.write_scope[0] in ("host", "host_dir") or not _is_under_dir(self.write_scope[1], tmp_root):
                 roots.append(tmp_root)
         return any(_is_under_dir(path_str, r) for r in roots)
 
@@ -467,6 +540,11 @@ class ToolExecutor:
             )
         if kind == "host" and _normalize_scope_host(target) == scope_val:
             return None
+        if kind == "host_dir":
+            scope_host, scope_dir = _split_host_dir(scope_val)
+            if _normalize_scope_host(target) == scope_host and _posix_under(path_str, scope_dir):
+                return None
+            return f"error: write/edit to {target}:{path_str} is outside worker scope {self._write_scope_label!r}"
         return f"error: write/edit to host {target!r} is outside worker scope {self._write_scope_label!r}"
 
     def _is_worker_scratch_only(self, target: str | None, path_str: str) -> bool:
@@ -561,7 +639,7 @@ class ToolExecutor:
             if orig is None or latest is None:
                 blocks.append(
                     f"--- a/{label}\n+++ b/{label}\n"
-                    "@@ [snapshot omitted due to 64KB/file or 256KB total cap; inspect directly with read()] @@"
+                    "@@ [snapshot omitted: remote full-file write or 64KB/256KB cap; inspect directly with read()] @@"
                 )
                 continue
             orig_lines = orig.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n").splitlines(keepends=True)
@@ -1031,7 +1109,7 @@ class ToolExecutor:
         scope_err = self._check_write_scope(path_str, target)
         if scope_err is not None:
             return scope_err, True
-        orig_raw: bytes | None = b""
+        orig_raw: bytes | None = b"" if target is None else None
         if target is None and not self._is_worker_scratch_only(None, path_str):
             p = Path(os.path.realpath(path_str))
             if p.is_file():

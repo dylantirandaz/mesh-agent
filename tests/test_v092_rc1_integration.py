@@ -42,7 +42,7 @@ async def test_v092_rc1_workers_roll_up_diffs_and_reads_into_6plus2_blind_falsif
     monkeypatch.delenv("MESH_BLIND_VERIFY", raising=False)
     monkeypatch.delenv("MESH_SUBAGENT_OUTPUT_CAP", raising=False)
 
-    assert __version__ == "0.9.2-rc1"
+    assert __version__ == "0.9.2-rc2"
 
     svc_a = tmp_path / "svc_a"
     svc_b = tmp_path / "svc_b"
@@ -220,3 +220,27 @@ async def test_v092_rc1_attack_symmetry_worker_scratch_script_keeps_shard1_skipp
     assert "Blind Coverage-Guided Verification" in shard_prompts[0]
     assert "none (bash-only edits are not tracked)" in shard_prompts[0]
     assert llm.parent_turn == 2
+
+
+async def test_v092_rc2_ipv6_host_dir_scope_collision_and_fencing(tmp_path, monkeypatch):
+    from mesh_agent.tools import SUBAGENT_WORKER_ALLOWED_TOOLS, ToolExecutor, _parse_scope, _scopes_collide
+
+    s_a = _parse_scope("[::1]:/srv/app1")
+    s_b = _parse_scope("[::1]:/srv/app2")
+    s_a_sub = _parse_scope("[::1]:/srv/app1/sub")
+    s_host = _parse_scope("[::1]")
+    assert s_a == ("host_dir", "::1:/srv/app1")
+    assert _scopes_collide(s_a, s_b) is False
+    assert _scopes_collide(s_a, s_a_sub) is True
+    assert _scopes_collide(s_a, s_host) is True
+
+    monkeypatch.setattr("mesh_agent.tools._ssh_run", lambda target, script, timeout_s=20.0: (0, b"", ""))
+    ex = ToolExecutor(
+        out_dir=tmp_path / "ipv6_out",
+        allowed_tools=SUBAGENT_WORKER_ALLOWED_TOOLS,
+        write_scope="[::1]:/srv/app1",
+    )
+    _, ok_err = await ex.execute("write", {"path": "/srv/app1/cfg.ini", "content": "ok\n", "host": "::1"}, "w1")
+    assert ok_err is False
+    out_bad, bad_err = await ex.execute("write", {"path": "/srv/app2/cfg.ini", "content": "no\n", "host": "::1"}, "w2")
+    assert bad_err is True and "outside worker scope" in out_bad

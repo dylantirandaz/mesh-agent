@@ -52,7 +52,7 @@ def _reply(text=None, tool_calls=None, *, cost=0.001, **extra):
 
 
 def test_version_and_daybreak_public_diff_critic_check(tmp_path):
-    assert __version__ == "0.9.2-rc1"
+    assert __version__ == "0.9.2-rc2"
     sub_def = next(t for t in MESH_TOOL_DEFS if t["name"] == "subagent")
     props = sub_def["parameters"]["properties"]
     assert set(props.keys()) == {"prompt", "max_turns", "mode", "scope"}
@@ -214,19 +214,19 @@ async def test_worker_write_fence_cross_host_local_dir_and_scratch_scripts(tmp_p
     assert err_edit_other is True and "outside worker scope" in out_edit_other
     assert ssh_writes == []
 
-    # Matching host (with user@ prefix) is allowed and recorded in _modified_paths & _orig_snapshots.
+    # Matching host (with user@ prefix) is allowed and normalized via _normalize_scope_host in telemetry keys.
     out_ok, err_ok = await host_ex.execute(
         "edit", {"path": "/etc/app.conf", "old_text": "old=1", "new_text": "old=2", "host": "root@web01"}, "t3"
     )
     assert err_ok is False
-    assert ("root@web01", "/etc/app.conf") in host_ex._modified_paths
-    assert host_ex._orig_snapshots[("root@web01", "/etc/app.conf")] == b"old=1\n"
+    assert ("web01", "/etc/app.conf") in host_ex._modified_paths
+    assert host_ex._orig_snapshots[("web01", "/etc/app.conf")] == b"old=1\n"
 
     # Local scratch probe script under $MESH_OUT_DIR is allowed and does NOT pollute _modified_paths!
     scratch_script = sub_out / "probe.py"
     out_scr, err_scr = await host_ex.execute("write", {"path": str(scratch_script), "content": "print('ok')\n"}, "t4")
     assert err_scr is False and scratch_script.read_text(encoding="utf-8") == "print('ok')\n"
-    assert all(h == "root@web01" for h, _ in host_ex._modified_paths)
+    assert all(h == "web01" for h, _ in host_ex._modified_paths)
 
     # Local path outside scratch dir (e.g. inside repo root, outside tmp) is blocked for host worker.
     outside_local = Path.cwd() / ".should_not_exist_worker_fence_test.tmp"
@@ -533,4 +533,126 @@ async def test_shared_file_locks_serialize_parent_and_worker_edits(tmp_path):
     )
     assert r1[1] is False and r2[1] is False
     assert target.read_text(encoding="utf-8") == "a = 10\nb = 20\n"
+
+
+async def test_p0_scope_urls_host_port_host_dir_and_parallel_remote_dirs(tmp_path, monkeypatch):
+    # P0 #2: URL schemes, host:port, and host:/remote/dir parsing & collision rules.
+    assert _parse_scope("wordpress:/var/www/html") == ("host_dir", "wordpress:/var/www/html")
+    assert _parse_scope("root@web01:/srv/app/") == ("host_dir", "web01:/srv/app")
+    assert _parse_scope("web01:/") == ("host", "web01")
+    assert _parse_scope("http://web01:8080") == ("host", "web01")
+    assert _parse_scope("https://WEB01:443/path") == ("host", "web01")
+    assert _parse_scope("ssh://root@web01") == ("host", "web01")
+    assert _parse_scope("ssh://root@web01:2222") == ("host", "web01")
+    assert _parse_scope("web01:22") == ("host", "web01")
+    assert _parse_scope("root@web01:2222") == ("host", "web01")
+    assert _parse_scope("http://[bad") == ("host", "")
+    assert _parse_scope("root@:/srv/app") == ("host", "")
+
+    local_uri = (tmp_path / "local_svc").resolve().as_uri()
+    assert _parse_scope(local_uri) == ("local", os.path.realpath(str(tmp_path / "local_svc")))
+
+    # Non-overlapping remote dirs on the same host do NOT collide; overlapping or whole-host DO collide.
+    assert _scopes_collide(_parse_scope("web01:/srv/app1"), _parse_scope("root@WEB01:/srv/app2")) is False
+    assert _scopes_collide(_parse_scope("web01:/srv"), _parse_scope("root@WEB01:/srv/app1")) is True
+    assert _scopes_collide(_parse_scope("web01"), _parse_scope("web01:/srv/app1")) is True
+    assert _scopes_collide(_parse_scope("http://web01:8080"), _parse_scope("ssh://root@web01")) is True
+    assert _scopes_collide(_parse_scope("web01:22"), _parse_scope("root@web01")) is True
+
+    ssh_calls = []
+
+    def fake_ssh(target, script, timeout_s=20.0):
+        ssh_calls.append((target, script))
+        if 'cat "$p"' in script:
+            return 0, b"orig=1\n", ""
+        return 0, b"", ""
+
+    monkeypatch.setattr("mesh_agent.tools._ssh_run", fake_ssh)
+
+    # Write fence on host:/remote/dir allows matching host + subdir, blocks traversal / outside dir / other host.
+    sub_out = tmp_path / "sub_wp"
+    wp_ex = ToolExecutor(
+        out_dir=sub_out,
+        allowed_tools=SUBAGENT_WORKER_ALLOWED_TOOLS,
+        write_scope="wordpress:/var/www/html",
+        isolate_tmpdir=True,
+    )
+    out_ok, err_ok = await wp_ex.execute(
+        "edit",
+        {"path": "/var/www/html/wp-config.php", "old_text": "orig=1", "new_text": "orig=2", "host": "root@wordpress"},
+        "t1",
+    )
+    assert err_ok is False
+    assert ("wordpress", "/var/www/html/wp-config.php") in wp_ex._modified_paths
+    assert wp_ex._orig_snapshots[("wordpress", "/var/www/html/wp-config.php")] == b"orig=1\n"
+
+    # Traversal out of /var/www/html, sibling dir /var/www/html2, and other host are blocked.
+    for bad_host, bad_path in (
+        ("wordpress", "/var/www/html/../other/a.php"),
+        ("wordpress", "/var/www/html2/index.php"),
+        ("wordpress", "/etc/passwd"),
+        ("db01", "/var/www/html/index.php"),
+    ):
+        out_bad, err_bad = await wp_ex.execute("write", {"path": bad_path, "content": "x", "host": bad_host}, "tbad")
+        assert err_bad is True and "outside worker scope" in out_bad
+
+    # Local scratch script under $MESH_OUT_DIR is allowed and excluded from _modified_paths.
+    scr = sub_out / "check.py"
+    out_s, err_s = await wp_ex.execute("write", {"path": str(scr), "content": "print(1)\n"}, "ts")
+    assert err_s is False and scr.is_file()
+    assert all(h == "wordpress" for h, _ in wp_ex._modified_paths)
+
+    # P1 #3: Remote write() must NOT fabricate b"" snapshot in _orig_snapshots, while still tracking _modified_paths,
+    # and prior edit() snapshot is preserved across a subsequent remote write() with different user@host casing.
+    out_rw_new, err_rw_new = await wp_ex.execute(
+        "write", {"path": "/var/www/html/overwritten.php", "content": "v2\n", "host": "WORDPRESS"}, "trw1"
+    )
+    assert err_rw_new is False
+    assert ("wordpress", "/var/www/html/overwritten.php") in wp_ex._modified_paths
+    assert wp_ex._orig_snapshots[("wordpress", "/var/www/html/overwritten.php")] is None
+
+    out_rw_prev, err_rw_prev = await wp_ex.execute(
+        "write", {"path": "/var/www/html/wp-config.php", "content": "orig=3\n", "host": "WORDPRESS"}, "trw2"
+    )
+    assert err_rw_prev is False
+    assert wp_ex._orig_snapshots[("wordpress", "/var/www/html/wp-config.php")] == b"orig=1\n"
+
+    # Parallel workers on non-overlapping remote dirs of the SAME host run concurrently; overlapping dir collides at 0 budget.
+    class ParallelRemoteDirLLM:
+        def __init__(self):
+            self.parent_turn = 0
+            self.forked = 0
+
+        def fork_subagent(self, tools):
+            self.forked += 1
+
+            class Sub:
+                async def complete(self, history):
+                    await asyncio.sleep(0.05)
+                    return _reply("remote dir worker ok")
+
+            return Sub()
+
+        async def complete(self, history):
+            self.parent_turn += 1
+            if self.parent_turn == 1:
+                return _reply(
+                    None,
+                    [
+                        {"id": "d1", "name": "subagent", "arguments": {"prompt": "a", "mode": "worker", "scope": "root@web01:/srv/app1"}},
+                        {"id": "d2", "name": "subagent", "arguments": {"prompt": "b", "mode": "worker", "scope": "web01:/srv/app2"}},
+                        {"id": "d3", "name": "subagent", "arguments": {"prompt": "c", "mode": "worker", "scope": "WEB01:/srv/app1/sub"}},
+                    ],
+                )
+            res = {r["id"]: r for r in history[-1]["results"]}
+            assert res["d1"]["is_error"] is False and "[subagent 1/4 used]" in res["d1"]["content"]
+            assert res["d2"]["is_error"] is False and "[subagent 2/4 used]" in res["d2"]["content"]
+            assert res["d3"]["is_error"] is True and "collides with active worker scope" in res["d3"]["content"]
+            return _reply("done")
+
+    llm = ParallelRemoteDirLLM()
+    agent = MeshAgent(llm=llm, emit=lambda _: None, session_dir=tmp_path / "sessions", max_subagents=4)
+    assert await agent.run("parallel remote dirs", asyncio.Event()) is True
+    assert llm.forked == 2
+
 
