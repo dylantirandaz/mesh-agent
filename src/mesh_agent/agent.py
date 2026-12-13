@@ -77,7 +77,7 @@ BLIND_DIFF_SHARD_PROMPT = (
     "## Overall authorized user task (for scope and context)\n"
     "{task_prompt}\n\n"
     "## Blind Diff Verification Assignment\n"
-    "You are an independent read-only verifier (`bash` and `read` only; do not modify files or restart services). "
+    "You are an independent read-only verifier (`bash`, `read`, and `search` only; do not modify files or restart services). "
     "Below are the mechanical file modifications made so far (via edit/write).\n"
     "Modified targets (via edit/write): {modified_list}\n\n"
     "```diff\n{diff_text}\n```\n\n"
@@ -95,7 +95,7 @@ BLIND_COVERAGE_SHARD_PROMPT = (
     "## Overall authorized user task (for scope and context)\n"
     "{task_prompt}\n\n"
     "## Blind Coverage-Guided Verification Assignment\n"
-    "You are an independent read-only verifier (`bash` and `read` only; do not modify files or restart services).\n"
+    "You are an independent read-only verifier (`bash`, `read`, and `search` only; do not modify files or restart services).\n"
     "Files modified so far (via edit/write): {modified_list}\n"
     "Files already read with 0 edits (via read; do not re-spend turns on already-read top-level configs or OS files): "
     "{read_only_list}\n\n"
@@ -406,7 +406,7 @@ class MeshAgent:
         if self.depth > 0:
             if self.subagent_mode == "blind":
                 return (
-                    "You are an independent read-only verifier subagent (`bash` and `read` only). "
+                    "You are an independent read-only verifier subagent (`bash`, `read`, and `search` only). "
                     "Do not modify files, restart services, or alter system state. "
                     "Run concise read-only code inspections and safe live functional or negative/boundary checks. "
                     "Reply ONLY with verified reproducible failing proofs (`file:line`, exact command, observed output) "
@@ -416,7 +416,7 @@ class MeshAgent:
             if self.subagent_mode == "worker":
                 return (
                     f"You are a scope-fenced worker subagent assigned exclusively to scope `{self.subagent_scope}`. "
-                    "You have `bash`, `read`, `edit`, and `write`. "
+                    "You have `bash`, `read`, `search`, `edit`, and `write`. "
                     "Only modify target files and services within your assigned scope; put temporary verification "
                     "scripts under `$TMPDIR` or `$MESH_OUT_DIR`. "
                     "Do not stop at the first issue or at top-level configuration files: trace enabled routes, "
@@ -428,7 +428,7 @@ class MeshAgent:
                     f"Tool outputs over {self.output_cap} bytes are saved under {self.out_dir}; inspect them with `read`."
                 )
             return (
-                "You are a read-only investigator and auditor subagent. You only have `bash` and `read`. "
+                "You are a read-only investigator and auditor subagent. You only have `bash`, `read`, and `search`. "
                 "Do not modify files, restart services, or alter system state; inspect only. "
                 "Read actual source handlers, extensions, auth/data-exposure paths, configs, and unexpected "
                 "file or integrity anomalies rather than stopping at directory listings or summaries. Batch "
@@ -442,7 +442,7 @@ class MeshAgent:
         parent_budget = self._parent_subagent_budget()
         subagent_tool_line = (
             "- `subagent`: launch a fresh-context subagent (supports parallel calls; default `mode=\"inspect\"` "
-            "with `bash` and `read` only, or `mode=\"worker\"` with `bash`, `read`, `edit`, `write` fenced to a "
+            "with `bash`, `read`, and `search` only, or `mode=\"worker\"` with `bash`, `read`, `search`, `edit`, `write` fenced to a "
             "non-overlapping `scope` host or directory) to audit or work on independent hosts, services, or "
             f"subsystems in parallel, or for targeted follow-up verification (up to {parent_budget} calls per run).\n"
             if parent_budget > 0
@@ -463,13 +463,16 @@ class MeshAgent:
             "You are an autonomous agent working in a terminal on the user's task. Keep working until the task "
             "is complete, then reply without a tool call; that reply ends the run.\n\n"
             "Tools (parallel calls are supported; parameters are documented in each tool's schema):\n"
-            "- `bash`: run a one-shot, non-interactive command and get its output and exit code. Give long-running "
-            "commands a larger timeout, or run them in the background with output redirected to a file.\n"
+            "- `bash`: run a one-shot, non-interactive command locally or on an optional SSH `host` and get its "
+            "output and exit code. Give long-running commands a larger timeout, or run them in the background "
+            "with output redirected to a file.\n"
+            "- `search`: search `content` (regex), `files` (paths), or `symbols` (definitions and routes) locally "
+            "or on an SSH `host`, auto-skipping VCS/vendor/binary/minified noise.\n"
             "- `terminal`: keep named interactive sessions (shells, REPLs, SSH, database or network clients, "
             "listeners) alive across turns: `start` one, `send` literal input, `poll` for new output, `list` "
             "active sessions, and `stop` sessions you no longer need.\n"
-            "- `read`, `edit`, `write`: view a file with line numbers, replace one or more unique exact substrings, "
-            "or write a whole file, locally or on an SSH `host`.\n"
+            "- `read`, `edit`, `write`: view a file with line numbers, replace one or more unique exact substrings "
+            "(or pass `revert: true` to restore the original snapshot), or write a whole file, locally or on an SSH `host`.\n"
             f"{subagent_tool_line}"
             f"Tool outputs over {self.output_cap} bytes are saved under {self.out_dir}; inspect them with `read`.\n\n"
             "Working discipline:\n"

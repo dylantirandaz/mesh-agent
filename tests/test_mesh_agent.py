@@ -1736,7 +1736,7 @@ def test_fork_subagent_inherits_full_effort_and_isolates_state(parent_effort):
     assert child.session_id != parent.session_id
     assert child.effort == parent_effort
     assert parent.effort == parent_effort
-    assert [t["name"] for t in child.tools] == ["bash", "read"]
+    assert [t["name"] for t in child.tools] == ["bash", "read", "search"]
     assert "subagent" in [t["name"] for t in parent.tools]
 
 
@@ -1815,7 +1815,7 @@ async def test_subagent_read_only_tool_restriction_spill_tag_and_usage_accountin
     agent = MeshAgent(llm=llm, emit=events.append, output_cap=4096, session_dir=tmp_path / "sessions")
     assert await agent.run("audit repo", asyncio.Event()) is True
     assert not (tmp_path / "nope.txt").exists()
-    assert llm.forked_tools == [["bash", "read"]]
+    assert llm.forked_tools == [["bash", "read", "search"]]
 
     # Spill file used isolated per-subagent directory with subagent-prefixed tag (no collision with parent t1_0.log).
     assert (agent.out_dir / "sub_1" / "sub_s1_t1_0.log").is_file()
@@ -2019,7 +2019,7 @@ def test_system_prompt_exp3_parent_and_readonly_subagent(tmp_path, monkeypatch):
 
     child_p = MeshAgent(llm=FakeLLM([]), emit=lambda _: None, session_dir=tmp_path / "s", depth=1, subagent_id="s1").system_prompt()
     assert "read-only investigator" in child_p
-    assert "`bash` and `read`" in child_p
+    assert "`bash`, `read`, and `search`" in child_p
     assert "actual source handlers" in child_p
     assert "`edit`" not in child_p and "`write`" not in child_p and "`subagent`" not in child_p
 
@@ -2039,8 +2039,8 @@ def test_parent_cancel_propagates_to_forked_subagent_llms():
 # ----- v0.9.0-rc1 tests ---------------------------------------------------------------------
 
 
-def test_version_is_092_rc2():
-    assert __version__ == "0.9.2-rc2"
+def test_version_is_093_search():
+    assert __version__ == "0.9.3-search"
 
 
 async def test_no_pre_exit_skeptic_on_long_run(tmp_path, monkeypatch):
@@ -2164,7 +2164,7 @@ async def test_cli_max_subagents_zero_disables_subagent_tool(tmp_path, monkeypat
     monkeypatch.setattr(sys, "stdin", io.StringIO("run"))
     rc = await cli.amain(["--config", str(cfg), "--session-dir", str(tmp_path / "sessions")])
     assert rc == 0
-    assert seen_tools == [["bash", "read", "edit", "write", "terminal"]]
+    assert seen_tools == [["bash", "read", "search", "edit", "write", "terminal"]]
 
 
 async def test_depth1_subagent_inherits_authorized_task_context_and_salvages_trail_on_failure(tmp_path, monkeypatch):

@@ -1,14 +1,18 @@
 from __future__ import annotations
 
+import ast
 import asyncio
 import base64
 import codecs
 import difflib
+import fnmatch
 import hashlib
+import json
 import math
 import os
 from pathlib import Path
 import posixpath
+import re
 import shlex
 import shutil
 import signal
@@ -20,6 +24,7 @@ from time import monotonic as _monotonic
 from typing import Any
 from urllib.parse import unquote, urlsplit
 from urllib.request import url2pathname
+import warnings
 
 
 _TERMINAL_ACTIONS = ("start", "send", "poll", "list", "stop")
@@ -34,20 +39,54 @@ _EDIT_SNIPPET_MAX_CHARS = 2400
 _SUBAGENT_MODES = ("inspect", "worker")
 _SNAPSHOT_FILE_CAP = 64 * 1024
 _SNAPSHOT_TOTAL_CAP = 256 * 1024
+_SEARCH_MODES = ("content", "files", "symbols")
+_SEARCH_SKIP_DIRS = (
+    ".git",
+    "node_modules",
+    "vendor",
+    "__pycache__",
+    ".venv",
+    "venv",
+    "dist",
+    "build",
+    ".tox",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".next",
+    "target",
+)
+_SEARCH_SKIP_SET = frozenset(_SEARCH_SKIP_DIRS)
+_SEARCH_MAX_FILE_BYTES = 4 * 1024 * 1024
+_SEARCH_DISPLAY_LINE_CAP = 300
+_SEARCH_TRACK_CAP = 20
+_SYNTAX_CHECK_TIMEOUT_S = 0.2
+_MATCH_LINE_RE = re.compile(r"^(.+?):(\d+):(.*)$")
+_SYMBOL_RE = (
+    r"^[ \t]*("
+    r"(async[ \t]+)?def[ \t]+[A-Za-z_][A-Za-z0-9_]*|"
+    r"class[ \t]+[A-Za-z_][A-Za-z0-9_]*|"
+    r"((export|public|private|protected|static|async|abstract|final)[ \t]+)*function[ \t]+&?[A-Za-z_$][A-Za-z0-9_$]*|"
+    r"func[ \t]+(\([^)]*\)[ \t]+)?[A-Za-z_][A-Za-z0-9_]*|"
+    r"(pub[ \t]+)?(async[ \t]+)?(fn|struct|enum|trait|impl|interface|type|module)[ \t]+[A-Za-z_][A-Za-z0-9_]*|"
+    r"(export[ \t]+)?(const|let|var)[ \t]+[A-Za-z_$][A-Za-z0-9_$]*[ \t]*=[ \t]*(async[ \t]*)?(\(|[A-Za-z_$][A-Za-z0-9_$]*[ \t]*=>)|"
+    r"(@[A-Za-z_][A-Za-z0-9_.]*\.(route|get|post|put|delete|patch)|[A-Za-z_][A-Za-z0-9_]*\.(get|post|put|delete|patch|use|all))\("
+    r")"
+)
 
 
 MESH_TOOL_DEFS: list[dict[str, Any]] = [
     {
         "name": "bash",
         "description": (
-            "Execute a bash command and return combined stdout/stderr and exit code. "
-            "Set timeout_s (default 120, no upper limit) per command."
+            "Execute a bash command locally or on an optional SSH host and return combined stdout/stderr "
+            "and exit code. Set timeout_s (default 120, no upper limit) per command."
         ),
         "parameters": {
             "type": "object",
             "properties": {
                 "command": {"type": "string", "description": "Bash command or script to execute."},
                 "timeout_s": {"type": "integer", "description": "Command timeout in seconds (default 120, no upper limit)."},
+                "host": {"type": "string", "description": "Optional SSH host (or user@host); omit for local execution."},
             },
             "required": ["command"],
         },
@@ -70,11 +109,39 @@ MESH_TOOL_DEFS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "search",
+        "description": (
+            "Search files, content (regex), or symbol/route definitions locally or over SSH. "
+            "Auto-skips VCS, dependency/vendor directories, binary files, and minified lines, returning "
+            "file-grouped line-numbered results with match counts."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "mode": {
+                    "type": "string",
+                    "enum": list(_SEARCH_MODES),
+                    "description": "Search mode: 'content' (default, regex search), 'files' (file paths), or 'symbols' (definitions/routes).",
+                },
+                "pattern": {
+                    "type": "string",
+                    "description": "Regex pattern to match (required for content; optional filter for files/symbols).",
+                },
+                "path": {"type": "string", "description": "Directory or file path to search (default '.')."},
+                "glob": {"type": "string", "description": "Optional filename glob filter (e.g. '*.py', '*.js')."},
+                "host": {"type": "string", "description": "Optional SSH host (or user@host); omit for local filesystem."},
+                "max_results": {"type": "integer", "description": "Maximum matches or files to return (default 100, max 500)."},
+            },
+            "required": [],
+        },
+    },
+    {
         "name": "edit",
         "description": (
             "Atomically replace one unique exact substring (old_text/new_text) or multiple unique exact "
-            "substrings (edits list) in a file while preserving ownership and permissions. "
-            "Optionally set host to edit over SSH."
+            "substrings (edits list) in a file while preserving ownership and permissions, or pass "
+            "revert=true to restore the file's first-touch snapshot. Reports a non-blocking syntax warning "
+            "when a native language parser detects an error. Optionally set host to edit over SSH."
         ),
         "parameters": {
             "type": "object",
@@ -93,6 +160,10 @@ MESH_TOOL_DEFS: list[dict[str, Any]] = [
                         },
                         "required": ["old_text", "new_text"],
                     },
+                },
+                "revert": {
+                    "type": "boolean",
+                    "description": "If true, restore the file to its first-touch snapshot from this run (omit old_text/new_text/edits).",
                 },
                 "host": {"type": "string", "description": "Optional SSH host (or user@host); omit for local filesystem."},
             },
@@ -140,9 +211,9 @@ MESH_TOOL_DEFS: list[dict[str, Any]] = [
         "name": "subagent",
         "description": (
             "Launch a fresh-context subagent (parallel calls are supported). Default mode='inspect' is "
-            "read-only with bash and read only to inspect separate services, hosts, or codebases in parallel, "
+            "read-only with bash, read, and search only to inspect separate services, hosts, or codebases in parallel, "
             "or to independently audit your work before finishing. Optional mode='worker' grants bash, read, "
-            "edit, and write fenced to a required non-overlapping scope (SSH host or local directory) for "
+            "search, edit, and write fenced to a required non-overlapping scope (SSH host or local directory) for "
             "end-to-end audit, edits, and live verification."
         ),
         "parameters": {
@@ -171,9 +242,9 @@ MESH_TOOL_DEFS: list[dict[str, Any]] = [
     },
 ]
 
-SUBAGENT_ALLOWED_TOOLS: frozenset[str] = frozenset({"bash", "read"})
+SUBAGENT_ALLOWED_TOOLS: frozenset[str] = frozenset({"bash", "read", "search"})
 SUBAGENT_TOOL_DEFS: list[dict[str, Any]] = [t for t in MESH_TOOL_DEFS if t["name"] in SUBAGENT_ALLOWED_TOOLS]
-SUBAGENT_WORKER_ALLOWED_TOOLS: frozenset[str] = frozenset({"bash", "read", "edit", "write"})
+SUBAGENT_WORKER_ALLOWED_TOOLS: frozenset[str] = frozenset({"bash", "read", "search", "edit", "write"})
 SUBAGENT_WORKER_TOOL_DEFS: list[dict[str, Any]] = [t for t in MESH_TOOL_DEFS if t["name"] in SUBAGENT_WORKER_ALLOWED_TOOLS]
 
 
@@ -500,6 +571,7 @@ class ToolExecutor:
         self._track_lock = threading.Lock()
         self._read_paths: dict[tuple[str, str], None] = {}
         self._modified_paths: dict[tuple[str, str], None] = {}
+        self._touched_hosts: dict[str, None] = {}
         self._orig_snapshots: dict[tuple[str, str], bytes | None] = {}
         self._latest_snapshots: dict[tuple[str, str], bytes | None] = {}
         self._orig_snapshot_bytes = 0
@@ -554,11 +626,37 @@ class ToolExecutor:
             return False
         return self._is_local_scratch(path_str)
 
+    def _check_bash_host_scope(self, target: str | None) -> str | None:
+        if target is None or self.write_scope is None:
+            return None
+        kind, scope_val = self.write_scope
+        norm_target = _normalize_scope_host(target)
+        if kind == "host" and norm_target == scope_val:
+            return None
+        if kind == "host_dir":
+            scope_host, _ = _split_host_dir(scope_val)
+            if norm_target == scope_host:
+                return None
+        return f"error: bash on host {target!r} is outside worker scope {self._write_scope_label!r}"
+
+    def _record_host(self, host: str | None) -> None:
+        norm = self._normalize_host(host)
+        if not norm:
+            return
+        key = _normalize_scope_host(norm)
+        if not key:
+            return
+        with self._track_lock:
+            self._touched_hosts.pop(key, None)
+            self._touched_hosts[key] = None
+
     def _record_read(self, host: str | None, path_str: str) -> None:
         path = path_str.strip()
         if not path:
             return
         norm_host = self._normalize_host(host)
+        if norm_host:
+            self._record_host(norm_host)
         key = self._telemetry_key(norm_host, path)
         with self._track_lock:
             self._read_paths.pop(key, None)
@@ -597,6 +695,8 @@ class ToolExecutor:
         if not path:
             return
         norm_host = self._normalize_host(host)
+        if norm_host:
+            self._record_host(norm_host)
         if self._is_worker_scratch_only(norm_host, path):
             return
         key = self._telemetry_key(norm_host, path)
@@ -607,16 +707,20 @@ class ToolExecutor:
             self._store_snapshot_locked(self._latest_snapshots, "_latest_snapshot_bytes", key, new_bytes, overwrite=True)
 
     def merge_tracking_from(self, other: ToolExecutor) -> None:
-        """Roll up mechanical read/modified paths and first-touch snapshots from a child executor."""
+        """Roll up mechanical read/modified paths, touched hosts, and first-touch snapshots from a child executor."""
         with other._track_lock:
             reads = list(other._read_paths)
             mods = list(other._modified_paths)
+            hosts = list(other._touched_hosts)
             origs = dict(other._orig_snapshots)
             latests = dict(other._latest_snapshots)
         with self._track_lock:
             for key in reads:
                 self._read_paths.pop(key, None)
                 self._read_paths[key] = None
+            for h in hosts:
+                self._touched_hosts.pop(h, None)
+                self._touched_hosts[h] = None
             for key in mods:
                 self._modified_paths.pop(key, None)
                 self._modified_paths[key] = None
@@ -767,10 +871,95 @@ class ToolExecutor:
             self._recent_bash.pop(next(iter(self._recent_bash)))
         return count
 
-    async def exec_bash(self, command: str, timeout_s: int, tag: str) -> tuple[str, bool]:
+    def _format_bash_output(
+        self,
+        *,
+        dup_key: str,
+        raw_bytes: bytes,
+        raw_text: str,
+        rc: int,
+        timed_out: bool,
+        to_s: int,
+        elapsed: float,
+        tag: str,
+        dropped_bytes: int = 0,
+        held_open: bool = False,
+    ) -> tuple[str, bool]:
+        text = raw_text
+        if dropped_bytes > 0:
+            text = f"{text}\n[output exceeded {_BASH_MAX_BUFFER_BYTES} bytes; {dropped_bytes} trailing bytes dropped]".strip()
+        if held_open:
+            text = f"{text}\n[a background process still holds stdout; redirect it (>file 2>&1 &) to keep it running reliably]".strip()
+        if timed_out:
+            text = f"{text}\n[command timed out after {to_s}s]".strip()
+        elif rc != 0:
+            text = f"{text}\n[exit code {rc}]".strip()
+        elif not text.strip():
+            text = "(no output, exit code 0)"
+
+        out_hash = hashlib.sha256(raw_bytes)
+        if dropped_bytes > 0:
+            out_hash.update(f":{dropped_bytes}".encode("ascii"))
+        dup_count = self._record_bash_result(dup_key, rc, out_hash.hexdigest())
+
+        notes: list[str] = []
+        if not timed_out and elapsed >= 5.0:
+            notes.append(f"[elapsed {elapsed:.1f}s]")
+        if not timed_out and rc == 0 and elapsed >= 15.0 and not raw_text.strip():
+            notes.append(
+                "[note: command exited 0 with no output; avoid passive waiting when active inspection, "
+                "testing, or next steps remain]"
+            )
+        if dup_count >= 2:
+            notes.append(
+                "[note: identical command returned identical output again; change approach or move to "
+                "the next step unless waiting on a state change]"
+            )
+        out = self.spill_if_needed(text, tag)
+        if notes:
+            out = f"{out}\n" + "\n".join(notes)
+        return out, timed_out
+
+    async def exec_bash(
+        self,
+        command: str,
+        timeout_s: int,
+        tag: str,
+        host: str | None = None,
+    ) -> tuple[str, bool]:
         if not command.strip():
             return "error: empty command", True
         to_s = max(1, int(timeout_s or 120))
+        target = self._normalize_host(host)
+        if target is not None:
+            scope_err = self._check_bash_host_scope(target)
+            if scope_err is not None:
+                return scope_err, True
+            self._record_host(target)
+            started = _monotonic()
+            rc, raw_out, err_str = await asyncio.to_thread(_ssh_run, target, command, float(to_s))
+            elapsed = _monotonic() - started
+            timed_out = rc == 124 and not raw_out and err_str.startswith("ssh timeout after ")
+            out_str = raw_out.decode("utf-8", errors="replace") if raw_out else ""
+            if timed_out:
+                raw_text = ""
+                raw_bytes = b""
+                rc = -1
+            else:
+                sep = "\n" if (out_str and not out_str.endswith("\n") and err_str) else ""
+                raw_text = f"{out_str}{sep}{err_str}" if err_str else out_str
+                raw_bytes = raw_text.encode("utf-8", errors="replace")
+            return self._format_bash_output(
+                dup_key=f"{_normalize_scope_host(target)}\0{command.strip()}",
+                raw_bytes=raw_bytes,
+                raw_text=raw_text,
+                rc=rc,
+                timed_out=timed_out,
+                to_s=to_s,
+                elapsed=elapsed,
+                tag=tag,
+            )
+
         started = _monotonic()
         env = {**os.environ, "MESH_OUT_DIR": str(self.out_dir)}
         if self._isolate_tmpdir:
@@ -829,41 +1018,19 @@ class ToolExecutor:
         elapsed = _monotonic() - started
         raw_bytes = b"".join(chunks) if chunks else b""
         raw_text = raw_bytes.decode("utf-8", errors="replace") if raw_bytes else ""
-        text = raw_text
         rc = -1 if timed_out else (proc.returncode or 0)
-        if dropped[0] > 0:
-            text = f"{text}\n[output exceeded {_BASH_MAX_BUFFER_BYTES} bytes; {dropped[0]} trailing bytes dropped]".strip()
-        if held_open:
-            text = f"{text}\n[a background process still holds stdout; redirect it (>file 2>&1 &) to keep it running reliably]".strip()
-        if timed_out:
-            text = f"{text}\n[command timed out after {to_s}s]".strip()
-        elif rc != 0:
-            text = f"{text}\n[exit code {rc}]".strip()
-        elif not text.strip():
-            text = "(no output, exit code 0)"
-
-        out_hash = hashlib.sha256(raw_bytes)
-        if dropped[0] > 0:
-            out_hash.update(f":{dropped[0]}".encode("ascii"))
-        dup_count = self._record_bash_result(command, rc, out_hash.hexdigest())
-
-        notes: list[str] = []
-        if not timed_out and elapsed >= 5.0:
-            notes.append(f"[elapsed {elapsed:.1f}s]")
-        if not timed_out and rc == 0 and elapsed >= 15.0 and not raw_text.strip():
-            notes.append(
-                "[note: command exited 0 with no output; avoid passive waiting when active inspection, "
-                "testing, or next steps remain]"
-            )
-        if dup_count >= 2:
-            notes.append(
-                "[note: identical command returned identical output again; change approach or move to "
-                "the next step unless waiting on a state change]"
-            )
-        out = self.spill_if_needed(text, tag)
-        if notes:
-            out = f"{out}\n" + "\n".join(notes)
-        return out, timed_out
+        return self._format_bash_output(
+            dup_key=command,
+            raw_bytes=raw_bytes,
+            raw_text=raw_text,
+            rc=rc,
+            timed_out=timed_out,
+            to_s=to_s,
+            elapsed=elapsed,
+            tag=tag,
+            dropped_bytes=dropped[0],
+            held_open=held_open,
+        )
 
     def _exec_read_sync(self, path_str: str, offset: int, limit: int, host: str | None, tag: str) -> tuple[str, bool]:
         if not path_str.strip():
@@ -920,6 +1087,396 @@ class ToolExecutor:
             hdr = f"[{target}:{path_str}: no lines in range from {off} (file has {total} lines)]"
         self._record_read(target, path_str)
         return self.spill_if_needed(hdr + ("\n" + "\n".join(body) if body else ""), tag), False
+
+    @staticmethod
+    def _clip_search_line(text: str) -> str:
+        clean = text.rstrip("\r\n")
+        if len(clean) > _SEARCH_DISPLAY_LINE_CAP:
+            return f"{clean[:_SEARCH_DISPLAY_LINE_CAP]} ... [truncated {len(clean)} chars]"
+        return clean
+
+    @staticmethod
+    def _is_binary_prefix(path: Path) -> bool:
+        try:
+            with path.open("rb") as fh:
+                return b"\x00" in fh.read(4096)
+        except OSError:
+            return True
+
+    def _search_local_rg(
+        self,
+        rg_bin: str,
+        mode: str,
+        regex_str: str,
+        filter_re: re.Pattern[str] | None,
+        path_str: str,
+        glob_str: str | None,
+        max_results: int,
+    ) -> tuple[list[tuple[str, int, str]], list[str], int, bool]:
+        fetch_cap = max(max_results * 4, 2000)
+        path_parts = set(Path(path_str).parts)
+        cmd = [rg_bin, "--color=never"]
+        if not Path(path_str).is_file():
+            for d in _SEARCH_SKIP_DIRS:
+                if d not in path_parts:
+                    cmd.extend(["-g", f"!**/{d}/**"])
+        if glob_str:
+            cmd.extend(["-g", glob_str])
+        if mode == "files":
+            cmd.extend(["--files", "--", path_str])
+        else:
+            cmd.extend(["--no-heading", "--with-filename", "--line-number", f"--max-columns={_READ_LINE_CAP}", "-e", regex_str, "--", path_str])
+        proc = subprocess.run(cmd, capture_output=True, timeout=20.0, stdin=subprocess.DEVNULL)
+        if proc.returncode not in (0, 1):
+            err = (proc.stderr or b"").decode("utf-8", errors="replace").strip()
+            raise RuntimeError(err or f"rg failed (rc={proc.returncode})")
+        raw_lines = (proc.stdout or b"").decode("utf-8", errors="replace").splitlines()
+        if mode == "files":
+            files: list[str] = []
+            total = 0
+            capped = False
+            for ln in raw_lines:
+                p = ln.strip()
+                if not p:
+                    continue
+                if filter_re is not None and not filter_re.search(p):
+                    continue
+                total += 1
+                if len(files) < max_results:
+                    files.append(p)
+                if total >= fetch_cap:
+                    capped = True
+                    break
+            return [], files, total, capped
+        matches: list[tuple[str, int, str]] = []
+        total = 0
+        capped = False
+        for ln in raw_lines:
+            m = _MATCH_LINE_RE.match(ln)
+            if not m:
+                continue
+            fpath, lno_s, body = m.group(1), m.group(2), m.group(3)
+            if body == "[Omitted long matching line]" or len(body) > _READ_LINE_CAP:
+                continue
+            if filter_re is not None and not filter_re.search(body):
+                continue
+            total += 1
+            if len(matches) < max_results:
+                matches.append((fpath, int(lno_s), body))
+            if total >= fetch_cap:
+                capped = True
+                break
+        return matches, [], total, capped
+
+    def _search_local_python(
+        self,
+        mode: str,
+        regex_obj: re.Pattern[str] | None,
+        filter_re: re.Pattern[str] | None,
+        root: Path,
+        glob_str: str | None,
+        max_results: int,
+    ) -> tuple[list[tuple[str, int, str]], list[str], int, bool]:
+        fetch_cap = max(max_results * 4, 2000)
+
+        def iter_files():
+            if root.is_file():
+                if not glob_str or fnmatch.fnmatch(root.name, glob_str):
+                    yield root
+                return
+            for dirpath, dirnames, filenames in os.walk(root):
+                dirnames[:] = [d for d in sorted(dirnames) if d not in _SEARCH_SKIP_SET]
+                for fname in sorted(filenames):
+                    if glob_str and not fnmatch.fnmatch(fname, glob_str):
+                        continue
+                    yield Path(dirpath) / fname
+
+        if mode == "files":
+            files: list[str] = []
+            total = 0
+            capped = False
+            for fp in iter_files():
+                p_str = str(fp)
+                if filter_re is not None and not filter_re.search(p_str):
+                    continue
+                total += 1
+                if len(files) < max_results:
+                    files.append(p_str)
+                if total >= fetch_cap:
+                    capped = True
+                    break
+            return [], files, total, capped
+
+        matches: list[tuple[str, int, str]] = []
+        total = 0
+        capped = False
+        for fp in iter_files():
+            try:
+                if fp.stat().st_size > _SEARCH_MAX_FILE_BYTES:
+                    continue
+            except OSError:
+                continue
+            if self._is_binary_prefix(fp):
+                continue
+            try:
+                with fp.open("r", encoding="utf-8", errors="replace") as fh:
+                    for lno, ln in enumerate(fh, 1):
+                        clean = ln.rstrip("\r\n")
+                        if len(clean) > _READ_LINE_CAP:
+                            continue
+                        if regex_obj is not None and not regex_obj.search(clean):
+                            continue
+                        if filter_re is not None and not filter_re.search(clean):
+                            continue
+                        total += 1
+                        if len(matches) < max_results:
+                            matches.append((str(fp), lno, clean))
+                        if total >= fetch_cap:
+                            capped = True
+                            break
+            except OSError:
+                continue
+            if capped:
+                break
+        return matches, [], total, capped
+
+    def _search_remote(
+        self,
+        target: str,
+        mode: str,
+        regex_str: str,
+        pattern: str | None,
+        filter_re: re.Pattern[str] | None,
+        path_str: str,
+        glob_str: str | None,
+        max_results: int,
+    ) -> tuple[list[tuple[str, int, str]], list[str], int, bool]:
+        fetch_cap = max(max_results * 4, 2000)
+        path_parts = set(posixpath.normpath(path_str).split("/"))
+        skip_dirs = [d for d in _SEARCH_SKIP_DIRS if d not in path_parts]
+        rg_skips = " ".join(f"-g {shlex.quote(f'!**/{d}/**')}" for d in skip_dirs)
+        find_prunes = " -o ".join(f"-name {shlex.quote(d)}" for d in skip_dirs)
+        find_prune_expr = f"\\( {find_prunes} \\) -prune -o " if find_prunes else ""
+        rg_glob = f" -g {shlex.quote(glob_str)}" if glob_str else ""
+        find_glob = f" -name {shlex.quote(glob_str)}" if glob_str else ""
+        pat_pipe = f' | grep -E -e {shlex.quote(pattern)} 2>/dev/null' if pattern else ""
+        if mode == "files":
+            search_cmd = (
+                f'if command -v rg >/dev/null 2>&1; then '
+                f'rg --files --color=never {rg_skips}{rg_glob} -- "$p" 2>/dev/null{pat_pipe} || true; '
+                f'else '
+                f'find "$p" {find_prune_expr}-type f{find_glob} -print 2>/dev/null{pat_pipe} || true; '
+                f'fi | head -n {fetch_cap + 1}\n'
+            )
+        else:
+            sym_filter = pat_pipe if (mode == "symbols" and pattern) else ""
+            search_cmd = (
+                f're={shlex.quote(regex_str)}\n'
+                f'if command -v rg >/dev/null 2>&1; then '
+                f'rg --no-heading --with-filename --line-number --color=never --max-columns={_READ_LINE_CAP} '
+                f'{rg_skips}{rg_glob} -e "$re" -- "$p" 2>/dev/null{sym_filter} || true; '
+                f'else '
+                f'gflag=""; grep -I "" /dev/null >/dev/null 2>&1 && gflag="-I"; '
+                f'find "$p" {find_prune_expr}-type f{find_glob} '
+                f'-exec grep -EnH $gflag -e "$re" -- {{}} + 2>/dev/null | awk \'length($0)<={_READ_LINE_CAP + 256}\'{sym_filter} || true; '
+                f'fi | head -n {fetch_cap + 1}\n'
+            )
+        script = (
+            f"p={shlex.quote(path_str)}\n"
+            'if [ ! -e "$p" ]; then echo "__MESH_ERR__: path not found: $p"; exit 1; fi\n'
+            + search_cmd
+        )
+        rc, raw_out, err = _ssh_run(target, script, timeout_s=25.0)
+        out = raw_out.decode("utf-8", errors="replace")
+        if rc != 0 or out.startswith("__MESH_ERR__:"):
+            detail = (out if out.startswith("__MESH_ERR__:") else (err or out)).replace("__MESH_ERR__:", "").strip()
+            raise RuntimeError(detail or f"remote search failed (rc={rc})")
+        raw_lines = out.splitlines()
+        capped = len(raw_lines) > fetch_cap
+        if capped:
+            raw_lines = raw_lines[:fetch_cap]
+        if mode == "files":
+            files = [ln.strip() for ln in raw_lines if ln.strip() and (filter_re is None or filter_re.search(ln.strip()))]
+            return [], files[:max_results], len(files), capped
+        matches: list[tuple[str, int, str]] = []
+        total = 0
+        for ln in raw_lines:
+            m = _MATCH_LINE_RE.match(ln)
+            if not m:
+                continue
+            fpath, lno_s, body = m.group(1), m.group(2), m.group(3)
+            if body == "[Omitted long matching line]" or len(body) > _READ_LINE_CAP:
+                continue
+            if filter_re is not None and not filter_re.search(body):
+                continue
+            total += 1
+            if len(matches) < max_results:
+                matches.append((fpath, int(lno_s), body))
+        return matches, [], total, capped
+
+    def _exec_search_sync(
+        self,
+        mode: str,
+        pattern: str | None,
+        path_str: str,
+        glob_str: str | None,
+        host: str | None,
+        max_results: int,
+        tag: str,
+    ) -> tuple[str, bool]:
+        m = (mode or "content").strip().lower()
+        if m not in _SEARCH_MODES:
+            return f"error: invalid search mode {mode!r} (expected one of: {', '.join(_SEARCH_MODES)})", True
+        pat = pattern.strip() if isinstance(pattern, str) and pattern.strip() else None
+        if m == "content" and not pat:
+            return "error: search mode='content' requires a non-empty pattern", True
+        compiled_pat: re.Pattern[str] | None = None
+        if pat is not None:
+            try:
+                compiled_pat = re.compile(pat)
+            except re.error as exc:
+                return f"error: invalid regex pattern {pat!r}: {exc}", True
+        lim = max(1, min(500, int(max_results or 100)))
+        search_path = path_str.strip() if isinstance(path_str, str) and path_str.strip() else "."
+        g_filter = glob_str.strip() if isinstance(glob_str, str) and glob_str.strip() else None
+        target = self._normalize_host(host)
+        label = search_path if target is None else f"{target}:{search_path}"
+
+        regex_str = pat if m == "content" else _SYMBOL_RE
+        regex_obj = compiled_pat if m == "content" else re.compile(_SYMBOL_RE)
+        filter_re = compiled_pat if m in ("files", "symbols") else None
+
+        try:
+            if target is None:
+                root = Path(search_path)
+                if not root.exists():
+                    return f"error: path not found: {search_path}", True
+                rg_bin = shutil.which("rg")
+                if rg_bin:
+                    matches, files, total, capped = self._search_local_rg(
+                        rg_bin, m, regex_str or "", filter_re, search_path, g_filter, lim
+                    )
+                else:
+                    matches, files, total, capped = self._search_local_python(
+                        m, regex_obj if m != "files" else None, filter_re, root, g_filter, lim
+                    )
+            else:
+                self._record_host(target)
+                matches, files, total, capped = self._search_remote(
+                    target, m, regex_str or "", pat, filter_re, search_path, g_filter, lim
+                )
+        except Exception as exc:
+            return f"error searching {label}: {exc}", True
+
+        total_str = f"{total}+" if capped else str(total)
+        if m == "files":
+            if not files:
+                return f"[search files {label}: 0 files]", False
+            if target is None and Path(search_path).is_file():
+                self._record_read(target, search_path)
+            hdr = f"[search files {label}: {len(files)}/{total_str} files]"
+            return self.spill_if_needed(hdr + "\n" + "\n".join(files), tag), False
+
+        if not matches:
+            return f"[search {m} {label}: 0 matches]", False
+
+        grouped: dict[str, list[tuple[int, str]]] = {}
+        for fpath, lno, body in matches:
+            grouped.setdefault(fpath, []).append((lno, body))
+        for tracked_idx, fpath in enumerate(grouped):
+            if tracked_idx >= _SEARCH_TRACK_CAP:
+                break
+            self._record_read(target, fpath)
+
+        hdr = f"[search {m} {label}: {len(matches)}/{total_str} matches across {len(grouped)} files]"
+        out_lines = [hdr]
+        for fpath, entries in grouped.items():
+            out_lines.append(f"{fpath}:")
+            for lno, body in entries:
+                out_lines.append(f"{lno:5d} | {self._clip_search_line(body)}")
+        return self.spill_if_needed("\n".join(out_lines), tag), False
+
+    @staticmethod
+    def _check_syntax_hint(path_str: str, content: str, target: str | None) -> str | None:
+        """Best-effort, non-blocking (<200ms) native syntax sanity check after edit/write."""
+        ext = Path(path_str).suffix.lower()
+        if not ext:
+            return None
+        if ext == ".py":
+            try:
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore", SyntaxWarning)
+                    ast.parse(content, filename=path_str)
+            except SyntaxError as exc:
+                loc = f"line {exc.lineno}: " if exc.lineno else ""
+                return f"[syntax warning (.py): {loc}{exc.msg}]"[:220]
+            return None
+        if ext == ".json":
+            try:
+                json.loads(content)
+            except ValueError as exc:
+                return f"[syntax warning (.json): {exc}]"[:220]
+            return None
+        if target is not None:
+            return None
+        cmd_map = {
+            ".sh": ("bash", "-n"),
+            ".php": ("php", "-l"),
+            ".js": ("node", "--check"),
+            ".mjs": ("node", "--check"),
+            ".cjs": ("node", "--check"),
+            ".rb": ("ruby", "-c"),
+        }
+        spec = cmd_map.get(ext)
+        if spec is None:
+            return None
+        prog, flag = spec
+        exe = shutil.which(prog)
+        if not exe:
+            return None
+        if prog == "bash" and os.name != "posix" and "system32" in exe.lower():
+            return None
+        try:
+            proc = subprocess.run(
+                [exe, flag, path_str],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                timeout=_SYNTAX_CHECK_TIMEOUT_S,
+            )
+        except (subprocess.TimeoutExpired, OSError):
+            return None
+        if proc.returncode == 0:
+            return None
+        raw_err = (proc.stderr or proc.stdout or b"").decode("utf-8", errors="replace")
+        first = next((ln.strip() for ln in raw_err.splitlines() if ln.strip()), f"exit code {proc.returncode}")
+        return f"[syntax warning ({ext}): {first[:180]}]"
+
+    def _exec_revert_sync(self, path_str: str, host: str | None) -> tuple[str, bool]:
+        if not path_str.strip():
+            return "error: empty path", True
+        target = self._normalize_host(host)
+        scope_err = self._check_write_scope(path_str, target)
+        if scope_err is not None:
+            return scope_err, True
+        label = path_str if target is None else f"{target}:{path_str}"
+        key = self._telemetry_key(target, path_str)
+        with self._track_lock:
+            if key not in self._orig_snapshots:
+                return f"revert error ({label}): no original snapshot recorded for this file in this session", True
+            orig = self._orig_snapshots[key]
+        if orig is None:
+            return (
+                f"revert error ({label}): original snapshot unavailable "
+                "(file exceeded snapshot cap or was a remote full-file write)"
+            ), True
+        err_msg = self._write_bytes(path_str, orig, target)
+        if err_msg:
+            return f"revert error ({label}): {err_msg}", True
+        if target is not None:
+            self._record_host(target)
+        with self._track_lock:
+            self._store_snapshot_locked(self._latest_snapshots, "_latest_snapshot_bytes", key, orig, overwrite=True)
+        return f"Reverted {label} to original snapshot ({len(orig)} bytes).", False
 
     @staticmethod
     def _parse_edit_hunks(args: dict[str, Any]) -> tuple[list[tuple[str, str]] | None, str | None]:
@@ -1100,7 +1657,13 @@ class ToolExecutor:
             start_ln, end_ln = line_spans[0] if line_spans else (1, 1)
             header = f"Edited {label} atomically (lines {start_ln}-{end_ln}, {len(out_bytes)} bytes)."
         snippet = self._format_edit_snippet(updated, line_spans)
-        return (f"{header}\n{snippet}" if snippet else header), False
+        syntax_hint = self._check_syntax_hint(path_str, updated, target)
+        parts = [header]
+        if snippet:
+            parts.append(snippet)
+        if syntax_hint:
+            parts.append(syntax_hint)
+        return "\n".join(parts), False
 
     def _exec_write_sync(self, path_str: str, content: str, host: str | None) -> tuple[str, bool]:
         if not path_str.strip():
@@ -1123,7 +1686,9 @@ class ToolExecutor:
         if err_msg:
             return f"write error ({label}): {err_msg}", True
         self._record_modification(target, path_str, orig_raw, out_bytes)
-        return f"Wrote {label} atomically ({len(out_bytes)} bytes, {content.count(chr(10)) + 1} lines).", False
+        msg = f"Wrote {label} atomically ({len(out_bytes)} bytes, {content.count(chr(10)) + 1} lines)."
+        syntax_hint = self._check_syntax_hint(path_str, content, target)
+        return (f"{msg}\n{syntax_hint}" if syntax_hint else msg), False
 
     @staticmethod
     def _parse_int(value: Any, default: int, name: str) -> int:
@@ -1282,14 +1847,36 @@ class ToolExecutor:
                     args.get("host"),
                     tag,
                 )
+            if name == "search":
+                return await asyncio.to_thread(
+                    self._exec_search_sync,
+                    str(args.get("mode") or "content"),
+                    args.get("pattern") if args.get("pattern") is None else str(args.get("pattern")),
+                    str(args.get("path") or "."),
+                    args.get("glob") if args.get("glob") is None else str(args.get("glob")),
+                    args.get("host"),
+                    self._parse_int(args.get("max_results"), 100, "max_results"),
+                    tag,
+                )
             if name == "edit":
                 path_str = str(args.get("path") or "")
                 if not path_str.strip():
                     return "error: empty path", True
+                revert = args.get("revert", False)
+                if not isinstance(revert, bool):
+                    return f"error: revert must be a boolean, got {revert!r}", True
+                host = args.get("host")
+                if revert:
+                    if any(args.get(k) is not None for k in ("old_text", "new_text", "edits")):
+                        return "error: specify either revert=true or old_text/edits, not both", True
+                    async with self._path_lock(path_str, host):
+                        out, is_err = await asyncio.to_thread(self._exec_revert_sync, path_str, host)
+                    if not is_err:
+                        self._recent_bash.clear()
+                    return out, is_err
                 hunks, parse_err = self._parse_edit_hunks(args)
                 if parse_err is not None or hunks is None:
                     return parse_err or "error: invalid edit arguments", True
-                host = args.get("host")
                 async with self._path_lock(path_str, host):
                     out, is_err = await asyncio.to_thread(self._exec_edit_sync, path_str, hunks, host)
                 if not is_err:
@@ -1315,9 +1902,10 @@ class ToolExecutor:
                     str(args.get("command") or ""),
                     self._parse_int(args.get("timeout_s"), 120, "timeout_s"),
                     tag,
+                    host=args.get("host"),
                 )
             if name == "terminal":
                 return await self.exec_terminal(args, tag)
-            return f"error: unknown tool {tool_name!r} (available: bash, read, edit, write, terminal)", True
+            return f"error: unknown tool {tool_name!r} (available: bash, read, search, edit, write, terminal)", True
         except Exception as exc:
             return f"error: {exc}", True

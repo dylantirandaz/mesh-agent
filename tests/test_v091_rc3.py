@@ -72,9 +72,9 @@ def test_rc3_preserves_rc1_subagent_schema_and_prompts_verbatim_and_drops_pruned
     assert not hasattr(agent_mod, "SUBAGENT_RESUME_BONUS")
 
     sub_tool = next(t for t in MESH_TOOL_DEFS if t["name"] == "subagent")
-    assert "Default mode='inspect' is read-only with bash and read only" in sub_tool["description"]
+    assert "Default mode='inspect' is read-only with bash, read, and search only" in sub_tool["description"]
     assert "or to independently audit your work before finishing." in sub_tool["description"]
-    assert "Optional mode='worker' grants bash, read, edit, and write" in sub_tool["description"]
+    assert "Optional mode='worker' grants bash, read, search, edit, and write" in sub_tool["description"]
     assert set(sub_tool["parameters"]["properties"].keys()) == {"prompt", "max_turns", "mode", "scope"}
     assert "resume" not in sub_tool["parameters"]["properties"]
 
@@ -93,7 +93,7 @@ def test_rc3_preserves_rc1_subagent_schema_and_prompts_verbatim_and_drops_pruned
     child = MeshAgent(llm=object(), emit=lambda _: None, session_dir=tmp_path / "c", depth=1, subagent_id="s1")
     child_p = child.system_prompt()
     assert child_p == (
-        "You are a read-only investigator and auditor subagent. You only have `bash` and `read`. "
+        "You are a read-only investigator and auditor subagent. You only have `bash`, `read`, and `search`. "
         "Do not modify files, restart services, or alter system state; inspect only. "
         "Read actual source handlers, extensions, auth/data-exposure paths, configs, and unexpected "
         "file or integrity anomalies rather than stopping at directory listings or summaries. Batch "
