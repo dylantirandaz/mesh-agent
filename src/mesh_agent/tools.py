@@ -398,17 +398,78 @@ def _is_echo_only(pending: bytearray, sent_line: str) -> bool:
     return sent_line.startswith(norm)
 
 
-def _ssh_run(target: str, script: str, timeout_s: float = 20.0) -> tuple[int, bytes, str]:
+_BASH_REMOTE_CMD = "command -v bash >/dev/null 2>&1 && exec bash -s || exec sh -s"
+_REMOTE_PY_SEARCH = (
+    "import fnmatch,os,re,sys\n"
+    "root,mode,rx_s,pat_s,glob_s,skips_s,cap_s=sys.argv[1:8]\n"
+    "cap=int(cap_s)\n"
+    "skips=set(x for x in skips_s.split(',') if x)\n"
+    "rx_main=re.compile(rx_s) if mode!='files' else None\n"
+    "rx_filt=re.compile(pat_s) if (pat_s and mode in ('files','symbols')) else None\n"
+    "def files():\n"
+    " if os.path.isfile(root):\n"
+    "  if not glob_s or fnmatch.fnmatch(os.path.basename(root),glob_s): yield root\n"
+    "  return\n"
+    " for dp,dns,fns in os.walk(root):\n"
+    "  dns[:]=[d for d in sorted(dns) if d not in skips]\n"
+    "  for fn in sorted(fns):\n"
+    "   if not glob_s or fnmatch.fnmatch(fn,glob_s): yield os.path.join(dp,fn)\n"
+    "n=0\n"
+    "for fp in files():\n"
+    " if mode=='files':\n"
+    "  if rx_filt is None or rx_filt.search(fp):\n"
+    "   print(fp); n+=1\n"
+    "   if n>=cap: break\n"
+    "  continue\n"
+    " try:\n"
+    "  if os.path.getsize(fp)>4194304: continue\n"
+    "  with open(fp,'rb') as bf:\n"
+    "   if b'\\x00' in bf.read(4096): continue\n"
+    "  with open(fp,'r',encoding='utf-8',errors='replace') as fh:\n"
+    "   for lno,ln in enumerate(fh,1):\n"
+    "    c=ln.rstrip('\\r\\n')\n"
+    "    if len(c)>2000: continue\n"
+    "    if rx_main.search(c) and (rx_filt is None or rx_filt.search(c)):\n"
+    "     print(f'{fp}:{lno}:{c}'); n+=1\n"
+    "     if n>=cap: break\n"
+    " except OSError: continue\n"
+    " if n>=cap: break\n"
+)
+_REMOTE_PY_SYM_FILTER = (
+    "import re,sys\n"
+    "rx=re.compile(sys.argv[1]); cap=int(sys.argv[2]); m_re=re.compile(r'^(.+?):(\\d+):(.*)$'); n=0\n"
+    "for ln in sys.stdin:\n"
+    " m=m_re.match(ln.rstrip('\\r\\n'))\n"
+    " if m and rx.search(m.group(3)):\n"
+    "  sys.stdout.write(ln); n+=1\n"
+    "  if n>=cap: break\n"
+)
+
+
+def _ssh_run(
+    target: str,
+    script: str,
+    timeout_s: float = 20.0,
+    *,
+    remote_cmd: str = "sh -s",
+) -> tuple[int, bytes, str]:
+    if target.strip().startswith("-"):
+        return 1, b"", f"invalid SSH host {target!r}: host must not start with '-'"
     try:
         proc = subprocess.run(
-            ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", target, "sh", "-s"],
+            ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "--", target, remote_cmd],
             input=script.encode("utf-8"),
             capture_output=True,
             timeout=timeout_s,
         )
         return proc.returncode, proc.stdout or b"", (proc.stderr or b"").decode("utf-8", errors="replace")
-    except subprocess.TimeoutExpired:
-        return 124, b"", f"ssh timeout after {timeout_s:.0f}s"
+    except subprocess.TimeoutExpired as exc:
+        raw_out = exc.stdout if isinstance(exc.stdout, bytes) else (exc.stdout.encode("utf-8", errors="replace") if exc.stdout else b"")
+        raw_err = exc.stderr if isinstance(exc.stderr, bytes) else (exc.stderr.encode("utf-8", errors="replace") if exc.stderr else b"")
+        err_text = raw_err.decode("utf-8", errors="replace")
+        timeout_note = f"ssh timeout after {timeout_s:.0f}s"
+        sep = "\n" if (err_text and not err_text.endswith("\n")) else ""
+        return 124, raw_out, f"{err_text}{sep}{timeout_note}" if err_text else timeout_note
     except Exception as exc:
         return 1, b"", f"ssh error: {exc}"
 
@@ -763,7 +824,11 @@ class ToolExecutor:
         if host is None:
             return None
         val = str(host).strip()
-        return val or None
+        if not val:
+            return None
+        if val.startswith("-"):
+            raise ValueError(f"invalid SSH host {val!r}: host must not start with '-'")
+        return val
 
     def _path_lock(self, path_str: str, host: Any) -> asyncio.Lock:
         raw_host = self._normalize_host(host)
@@ -937,13 +1002,23 @@ class ToolExecutor:
                 return scope_err, True
             self._record_host(target)
             started = _monotonic()
-            rc, raw_out, err_str = await asyncio.to_thread(_ssh_run, target, command, float(to_s))
+
+            def _run_remote_bash() -> tuple[int, bytes, str]:
+                try:
+                    return _ssh_run(target, command, float(to_s), remote_cmd=_BASH_REMOTE_CMD)
+                except TypeError:
+                    return _ssh_run(target, command, float(to_s))
+
+            rc, raw_out, err_str = await asyncio.to_thread(_run_remote_bash)
             elapsed = _monotonic() - started
-            timed_out = rc == 124 and not raw_out and err_str.startswith("ssh timeout after ")
+            timeout_marker = f"ssh timeout after {float(to_s):.0f}s"
+            timed_out = rc == 124 and (err_str == timeout_marker or err_str.endswith("\n" + timeout_marker))
             out_str = raw_out.decode("utf-8", errors="replace") if raw_out else ""
             if timed_out:
-                raw_text = ""
-                raw_bytes = b""
+                partial_err = err_str[: -len(timeout_marker)].rstrip("\n")
+                sep = "\n" if (out_str and not out_str.endswith("\n") and partial_err) else ""
+                raw_text = f"{out_str}{sep}{partial_err}" if partial_err else out_str
+                raw_bytes = raw_text.encode("utf-8", errors="replace")
                 rc = -1
             else:
                 sep = "\n" if (out_str and not out_str.endswith("\n") and err_str) else ""
@@ -1252,6 +1327,7 @@ class ToolExecutor:
         max_results: int,
     ) -> tuple[list[tuple[str, int, str]], list[str], int, bool]:
         fetch_cap = max(max_results * 4, 2000)
+        limit_n = fetch_cap + 1
         path_parts = set(posixpath.normpath(path_str).split("/"))
         skip_dirs = [d for d in _SEARCH_SKIP_DIRS if d not in path_parts]
         rg_skips = " ".join(f"-g {shlex.quote(f'!**/{d}/**')}" for d in skip_dirs)
@@ -1259,27 +1335,74 @@ class ToolExecutor:
         find_prune_expr = f"\\( {find_prunes} \\) -prune -o " if find_prunes else ""
         rg_glob = f" -g {shlex.quote(glob_str)}" if glob_str else ""
         find_glob = f" -name {shlex.quote(glob_str)}" if glob_str else ""
-        pat_pipe = f' | grep -E -e {shlex.quote(pattern)} 2>/dev/null' if pattern else ""
+        py_search_call = (
+            f"python3 -c {shlex.quote(_REMOTE_PY_SEARCH)} "
+            f'"$p" {shlex.quote(mode)} {shlex.quote(regex_str)} {shlex.quote(pattern or "")} '
+            f'{shlex.quote(glob_str or "")} {shlex.quote(",".join(skip_dirs))} {limit_n}'
+        )
+        awk_sym_body = (
+            'awk -v pat="$pat" \'length($0)<=' + str(_READ_LINE_CAP + 256) + ' '
+            '{if (match($0, /:[0-9]+:/)) {b=substr($0, RSTART+RLENGTH); if (b ~ pat) print $0}}\''
+        )
+        pcre_only = bool(re.search(r"\(\?|\\[dDsSwW]", regex_str if mode != "files" else (pattern or "")))
+        pcre_guard = (
+            'if [ "$gmode" = "-E" ]; then '
+            'echo "__MESH_ERR__: remote grep regex error: host lacks rg/python3/grep -P for PCRE syntax; use POSIX ERE"; exit 1; '
+            'fi; '
+            if pcre_only
+            else ""
+        )
         if mode == "files":
+            rg_pat = f' | rg --color=never -e {shlex.quote(pattern)} 2>/dev/null' if pattern else ""
+            grep_pat = f' | grep $gmode -e {shlex.quote(pattern)} 2>/dev/null' if pattern else ""
+            posix_validate = (
+                f'{pcre_guard}'
+                f'err=$(printf "" | grep $gmode -e {shlex.quote(pattern)} 2>&1); '
+                f'if [ $? -gt 1 ]; then echo "__MESH_ERR__: remote grep regex error: $err"; exit 1; fi; '
+                if pattern
+                else ""
+            )
             search_cmd = (
                 f'if command -v rg >/dev/null 2>&1; then '
-                f'rg --files --color=never {rg_skips}{rg_glob} -- "$p" 2>/dev/null{pat_pipe} || true; '
+                f'rg --files --color=never {rg_skips}{rg_glob} -- "$p" 2>/dev/null{rg_pat} | head -n {limit_n} || true; '
+                f'elif command -v python3 >/dev/null 2>&1; then '
+                f'{py_search_call}; '
                 f'else '
-                f'find "$p" {find_prune_expr}-type f{find_glob} -print 2>/dev/null{pat_pipe} || true; '
-                f'fi | head -n {fetch_cap + 1}\n'
+                f'gmode="-E"; printf "123\\n" | grep -P \'\\d+\' >/dev/null 2>&1 && gmode="-P"; '
+                f'{posix_validate}'
+                f'find "$p" {find_prune_expr}-type f{find_glob} -print 2>/dev/null{grep_pat} | head -n {limit_n} || true; '
+                f'fi\n'
             )
         else:
-            sym_filter = pat_pipe if (mode == "symbols" and pattern) else ""
+            if mode == "symbols" and pattern:
+                rg_body_pipe = (
+                    f' | if command -v python3 >/dev/null 2>&1; then '
+                    f'python3 -c {shlex.quote(_REMOTE_PY_SYM_FILTER)} "$pat" {limit_n}; '
+                    f'else {awk_sym_body} | head -n {limit_n}; fi'
+                )
+                posix_post = f' | {awk_sym_body} | head -n {limit_n}'
+            else:
+                rg_body_pipe = f' | head -n {limit_n}'
+                posix_post = f' | awk \'length($0)<={_READ_LINE_CAP + 256}\' | head -n {limit_n}'
             search_cmd = (
                 f're={shlex.quote(regex_str)}\n'
+                f'pat={shlex.quote(pattern or "")}\n'
                 f'if command -v rg >/dev/null 2>&1; then '
+                f'err=$(printf "" | rg --color=never -e "$re" 2>&1); '
+                f'if [ $? -gt 1 ]; then echo "__MESH_ERR__: remote rg regex error: $err"; exit 1; fi; '
                 f'rg --no-heading --with-filename --line-number --color=never --max-columns={_READ_LINE_CAP} '
-                f'{rg_skips}{rg_glob} -e "$re" -- "$p" 2>/dev/null{sym_filter} || true; '
+                f'{rg_skips}{rg_glob} -e "$re" -- "$p" 2>/dev/null{rg_body_pipe} || true; '
+                f'elif command -v python3 >/dev/null 2>&1; then '
+                f'{py_search_call}; '
                 f'else '
-                f'gflag=""; grep -I "" /dev/null >/dev/null 2>&1 && gflag="-I"; '
+                f'gmode="-E"; printf "123\\n" | grep -P \'\\d+\' >/dev/null 2>&1 && gmode="-P"; '
+                f'{pcre_guard}'
+                f'gflag=""; printf "" | grep -I "" >/dev/null 2>&1; [ $? -le 1 ] && gflag="-I"; '
+                f'err=$(printf "" | grep $gmode -e "$re" 2>&1); '
+                f'if [ $? -gt 1 ]; then echo "__MESH_ERR__: remote grep regex error: $err"; exit 1; fi; '
                 f'find "$p" {find_prune_expr}-type f{find_glob} '
-                f'-exec grep -EnH $gflag -e "$re" -- {{}} + 2>/dev/null | awk \'length($0)<={_READ_LINE_CAP + 256}\'{sym_filter} || true; '
-                f'fi | head -n {fetch_cap + 1}\n'
+                f'-exec grep $gmode -nH $gflag -e "$re" -- {{}} + 2>/dev/null{posix_post} || true; '
+                f'fi\n'
             )
         script = (
             f"p={shlex.quote(path_str)}\n"
@@ -1438,7 +1561,7 @@ class ToolExecutor:
             return None
         try:
             proc = subprocess.run(
-                [exe, flag, path_str],
+                [exe, flag, os.path.abspath(path_str)],
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
                 timeout=_SYNTAX_CHECK_TIMEOUT_S,
