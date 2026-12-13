@@ -15,6 +15,7 @@ import zlib
 from typing import Any, Callable, TextIO
 
 from .llm import HTTPStatusError, is_context_overflow_text
+from .local_files import local_change_sets
 from .tools import SUBAGENT_ALLOWED_TOOLS, SUBAGENT_TOOL_DEFS, ToolExecutor
 
 MAX_CONTINUATIONS = 3  # consecutive output-limit continuations before the run fails
@@ -881,6 +882,8 @@ class MeshAgent:
 
             tag_prefix = f"sub_{self.subagent_id}_" if self.subagent_id else ""
 
+            local_sets = local_change_sets(tcs, self.tools.allowed_tools)
+
             async def run_one(idx: int, tc: dict[str, Any]) -> dict[str, Any]:
                 tname = (tc.get("name") or "").strip()
                 args = tc.get("arguments") or {}
@@ -897,6 +900,10 @@ class MeshAgent:
                 try:
                     if tname.lower() == "subagent" and self.depth == 0:
                         out_txt, is_err = await self._run_subagent(args, stop_event, task_prompt=prompt)
+                    elif idx in local_sets:
+                        out_txt, is_err = await self.tools.execute_local_set(
+                            local_sets[idx], tname, args, f"{tag_prefix}t{self.turn}_{idx}"
+                        )
                     else:
                         out_txt, is_err = await self.tools.execute(tname, args, f"{tag_prefix}t{self.turn}_{idx}")
                 except asyncio.CancelledError:

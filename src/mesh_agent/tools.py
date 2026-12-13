@@ -11,11 +11,12 @@ import posixpath
 import shlex
 import shutil
 import signal
-import stat
 import subprocess
-import tempfile
 from time import monotonic as _monotonic
 from typing import Any
+
+from .local_edits import Hunks, plan_edits
+from .local_files import LocalChangeSet, LocalFiles
 
 
 _TERMINAL_ACTIONS = ("start", "send", "poll", "list", "stop")
@@ -363,6 +364,7 @@ class ToolExecutor:
         self.allowed_tools = frozenset(allowed_tools) if allowed_tools is not None else None
         self._terminals: dict[str, _Terminal] = {}
         self._starting_terminals: set[str] = set()
+        self._local = LocalFiles()
         self._file_locks: dict[tuple[str, str], asyncio.Lock] = {}
         self._recent_bash: dict[str, tuple[int, str, int]] = {}
 
@@ -385,6 +387,7 @@ class ToolExecutor:
 
     async def close(self) -> None:
         """Stop every terminal session. Safe to call repeatedly."""
+        await self._local.close()
         terminals = list(self._terminals.values())
         await asyncio.gather(*(self._stop_terminal(t) for t in terminals), return_exceptions=True)
 
@@ -408,33 +411,7 @@ class ToolExecutor:
         return f"{head}\n\n... [spilled {len(raw)} bytes / {lines} lines to {spill_file}] ...\n\n{tail}"
 
     @staticmethod
-    def _write_bytes(path_str: str, data: bytes, target: str | None) -> str | None:
-        if target is None:
-            path = Path(os.path.realpath(path_str))
-            path.parent.mkdir(parents=True, exist_ok=True)
-            st = path.stat() if path.exists() else None
-            fd, tmp_name = tempfile.mkstemp(prefix=".mesh-tmp-", dir=str(path.parent))
-            try:
-                with os.fdopen(fd, "wb") as f:
-                    f.write(data)
-                if st is not None:
-                    os.chmod(tmp_name, stat.S_IMODE(st.st_mode))
-                    if hasattr(os, "chown"):
-                        try:
-                            os.chown(tmp_name, st.st_uid, st.st_gid)
-                        except OSError:
-                            pass
-                else:
-                    os.chmod(tmp_name, 0o644)
-                os.replace(tmp_name, path)
-                return None
-            except Exception as exc:
-                try:
-                    os.unlink(tmp_name)
-                except OSError:
-                    pass
-                return str(exc)
-
+    def _write_remote(path_str: str, data: bytes, target: str) -> str | None:
         b64 = base64.b64encode(data).decode("ascii")
         script = (
             f"p={shlex.quote(path_str)}\n"
@@ -579,28 +556,6 @@ class ToolExecutor:
         off = max(1, int(offset or 1))
         lim = max(1, min(500, int(limit or 200)))
         target = self._normalize_host(host)
-        if target is None:
-            p = Path(path_str)
-            if not p.is_file():
-                return f"error: file not found: {path_str}", True
-            numbered: list[str] = []
-            total = 0
-            try:
-                with p.open("r", encoding="utf-8", errors="replace") as fh:
-                    for total, ln in enumerate(fh, 1):
-                        if off <= total < off + lim:
-                            clean = ln.rstrip("\r\n")
-                            if len(clean) > _READ_LINE_CAP:
-                                clean = f"{clean[:_READ_LINE_CAP]} ... [line truncated: {len(clean)} chars]"
-                            numbered.append(f"{total:5d} | {clean}")
-            except Exception as exc:
-                return f"error reading {path_str}: {exc}", True
-            if numbered:
-                hdr = f"[{path_str}: lines {off}-{off + len(numbered) - 1} of {total}]"
-            else:
-                hdr = f"[{path_str}: no lines in range from {off} (file has {total} lines)]"
-            return self.spill_if_needed(hdr + ("\n" + "\n".join(numbered) if numbered else ""), tag), False
-
         end = off + lim - 1
         script = (
             f"p={shlex.quote(path_str)}\n"
@@ -652,45 +607,73 @@ class ToolExecutor:
         new_text = args.get("new_text")
         if not isinstance(old_text, str) or not old_text:
             return None, "error: old_text must be non-empty"
-        if new_text is None:
-            new_text = ""
-        elif not isinstance(new_text, str):
+        if not isinstance(new_text, str):
             return None, "error: new_text must be a string"
         return [(old_text, new_text)], None
 
+    @classmethod
+    def _format_edit_snippet(
+        cls, updated: str, spans: list[tuple[int, int]], *, shared: bool = False,
+    ) -> str:
+        lines, clipped = cls._snippet_lines(updated, spans, _EDIT_SNIPPET_CONTEXT)
+        if shared and clipped:
+            # Only one result carries the preview for a batch. Drop surrounding
+            # context before letting it displace the later edits.
+            lines, clipped = cls._snippet_lines(updated, spans, 0)
+            if clipped:
+                # One large insertion should not hide every other location.
+                lines, _ = cls._snippet_lines(updated, [(s, s) for s, _ in spans], 0)
+        if clipped:
+            lines.append("... [snippet truncated; use read() for full file]")
+        return "\n".join(lines)
+
     @staticmethod
-    def _format_edit_snippet(updated: str, line_spans: list[tuple[int, int]]) -> str:
-        raw_lines = updated.split("\n")
-        if raw_lines and raw_lines[-1] == "":
-            raw_lines.pop()
-        all_lines = [ln[:-1] if ln.endswith("\r") else ln for ln in raw_lines]
-        if not all_lines or not line_spans:
-            return ""
-        total = len(all_lines)
+    def _snippet_lines(
+        updated: str, spans: list[tuple[int, int]], context: int,
+    ) -> tuple[list[str], bool]:
+        # Locate only the windows that will be displayed. Splitting the entire
+        # document used to allocate a separate string for every untouched line.
         windows: list[tuple[int, int]] = []
-        for s_ln, e_ln in sorted(line_spans):
-            lo = max(1, s_ln - _EDIT_SNIPPET_CONTEXT)
-            hi = min(total, e_ln + _EDIT_SNIPPET_CONTEXT)
-            if lo > hi:
+        for start, stop in sorted(spans):
+            if stop > start and updated[stop - 1] == "\n":
+                stop -= 1
+            left = updated.rfind("\n", 0, start)
+            right = updated.find("\n", stop)
+            for _ in range(context):
+                if left >= 0:
+                    left = updated.rfind("\n", 0, left)
+                if right >= 0:
+                    right = updated.find("\n", right + 1)
+            lo, hi = left + 1, len(updated) if right < 0 else right + 1
+            if lo >= hi:
                 continue
-            if windows and lo <= windows[-1][1] + 1:
+            if windows and lo <= windows[-1][1]:
                 windows[-1] = (windows[-1][0], max(windows[-1][1], hi))
             else:
                 windows.append((lo, hi))
+
         out_lines: list[str] = []
-        chars = 0
-        line_count = 0
+        chars = line_count = cursor = 0
+        ln = 1
         truncated = False
         for w_idx, (lo, hi) in enumerate(windows):
             need_sep = w_idx > 0
-            for ln in range(lo, hi + 1):
+            ln += updated.count("\n", cursor, lo)
+            cursor = lo
+            while cursor < hi:
                 if line_count >= _EDIT_SNIPPET_MAX_LINES or chars >= _EDIT_SNIPPET_MAX_CHARS:
                     truncated = True
                     break
-                raw_ln = all_lines[ln - 1]
-                if len(raw_ln) > _READ_LINE_CAP:
-                    raw_ln = f"{raw_ln[:_READ_LINE_CAP]} ... [line truncated: {len(raw_ln)} chars]"
+                end = updated.find("\n", cursor, hi)
+                if end < 0:
+                    end = hi
+                length = end - cursor - int(end > cursor and updated[end - 1] == "\r")
+                raw_ln = updated[cursor:cursor + min(length, _READ_LINE_CAP)]
+                if length > _READ_LINE_CAP:
+                    raw_ln += f" ... [line truncated: {length} chars]"
                 formatted = f"{ln:5d} | {raw_ln}"
+                cursor = end + 1
+                ln += 1
                 if line_count > 0 and chars + len(formatted) + 1 > _EDIT_SNIPPET_MAX_CHARS:
                     truncated = True
                     break
@@ -705,15 +688,37 @@ class ToolExecutor:
                 line_count += 1
             if truncated:
                 break
-        if truncated:
-            out_lines.append("... [snippet truncated; use read() for full file]")
-        return "\n".join(out_lines)
+        return out_lines, truncated
+
+    def _edit_local(self, path_str: str, calls: list[Hunks], *, source: Path) -> tuple[str, bool]:
+        path = Path(path_str)
+        if not source.is_file():
+            return f"error: file not found: {path_str}", True
+        raw = source.read_bytes()
+        try:
+            updated, spans = plan_edits(raw.decode("utf-8"), calls)
+        except UnicodeDecodeError:
+            return f"edit error ({path_str}): file is not valid UTF-8", True
+        except ValueError as exc:
+            return f"edit error ({path_str}): {exc} No changes applied.", True
+
+        data = updated.encode("utf-8")
+        # read() uses universal newlines. Map offsets for snippets only, leaving
+        # the original bytes outside replacement spans exactly as they were.
+        if "\r" in updated:
+            spans = [(s - updated.count("\r\n", 0, s), e - updated.count("\r\n", 0, e)) for s, e in spans]
+            updated = updated.replace("\r\n", "\n").replace("\r", "\n")
+        result = self._edit_result(path_str, updated, spans, sum(map(len, calls)), len(data),
+                                   shared=len(calls) > 1)
+        return self._local.replace(path, data, raw, source=source, message=result), False
 
     def _exec_edit_sync(
         self,
         path_str: str,
-        hunks: list[tuple[str, str]],
+        hunks: Hunks,
         host: str | None,
+        *,
+        source: Path | None = None,
     ) -> tuple[str, bool]:
         if not path_str.strip():
             return "error: empty path", True
@@ -722,26 +727,19 @@ class ToolExecutor:
         target = self._normalize_host(host)
 
         if target is None:
-            p = Path(path_str)
-            if not p.is_file():
-                return f"error: file not found: {path_str}", True
-            label = path_str
-            try:
-                raw = p.read_bytes()
-            except Exception as exc:
-                return f"error reading {path_str}: {exc}", True
-        else:
-            label = f"{target}:{path_str}"
-            script = (
-                f"p={shlex.quote(path_str)}\n"
-                'if [ ! -f "$p" ]; then echo "__MESH_ERR__: file not found: $p"; exit 1; fi\n'
-                'cat "$p"\n'
-            )
-            rc, raw, err = _ssh_run(target, script, timeout_s=20.0)
-            if rc != 0 or raw.startswith(b"__MESH_ERR__:"):
-                msg = raw.decode("utf-8", errors="replace")
-                detail = (msg if raw.startswith(b"__MESH_ERR__:") else (err or msg)).replace("__MESH_ERR__:", "").strip()
-                return f"error reading {label}: {detail}", True
+            return self._edit_local(path_str, [hunks], source=source or Path(path_str).resolve())
+
+        label = f"{target}:{path_str}"
+        script = (
+            f"p={shlex.quote(path_str)}\n"
+            'if [ ! -f "$p" ]; then echo "__MESH_ERR__: file not found: $p"; exit 1; fi\n'
+            'cat "$p"\n'
+        )
+        rc, raw, err = _ssh_run(target, script, timeout_s=20.0)
+        if rc != 0 or raw.startswith(b"__MESH_ERR__:"):
+            msg = raw.decode("utf-8", errors="replace")
+            detail = (msg if raw.startswith(b"__MESH_ERR__:") else (err or msg)).replace("__MESH_ERR__:", "").strip()
+            return f"error reading {label}: {detail}", True
 
         try:
             content = raw.decode("utf-8")
@@ -785,32 +783,42 @@ class ToolExecutor:
             updated = updated[:idx] + new_text + updated[old_end:]
 
         out_bytes = updated.encode("utf-8")
-        err_msg = self._write_bytes(path_str, out_bytes, target)
+        err_msg = self._write_remote(path_str, out_bytes, target)
         if err_msg:
             return f"edit error ({label}): {err_msg}", True
+        return self._edit_result(label, updated, spans, len(hunks), len(out_bytes)), False
 
-        line_spans: list[tuple[int, int]] = []
-        for s, e in spans:
-            start_ln = updated[:s].count("\n") + 1
-            end_pos = e - 1 if (e > s and updated[e - 1] == "\n") else e
-            end_ln = max(start_ln, updated[:end_pos].count("\n") + 1)
-            line_spans.append((start_ln, end_ln))
-
-        if multi:
-            header = f"Edited {label} atomically ({len(hunks)} edits, {len(out_bytes)} bytes)."
+    def _edit_result(
+        self, label: str, updated: str, spans: list[tuple[int, int]], count: int, size: int,
+        *, shared: bool = False,
+    ) -> str:
+        if count > 1:
+            header = f"Edited {label} atomically ({count} edits, {size} bytes)."
         else:
-            start_ln, end_ln = line_spans[0] if line_spans else (1, 1)
-            header = f"Edited {label} atomically (lines {start_ln}-{end_ln}, {len(out_bytes)} bytes)."
-        snippet = self._format_edit_snippet(updated, line_spans)
-        return (f"{header}\n{snippet}" if snippet else header), False
+            start, stop = spans[0]
+            if stop > start and updated[stop - 1] == "\n":
+                stop -= 1
+            start_ln = updated.count("\n", 0, start) + 1
+            end_ln = start_ln + updated.count("\n", start, stop)
+            header = f"Edited {label} atomically (lines {start_ln}-{end_ln}, {size} bytes)."
+        snippet = self._format_edit_snippet(updated, spans, shared=shared)
+        return f"{header}\n{snippet}" if snippet else header
 
-    def _exec_write_sync(self, path_str: str, content: str, host: str | None) -> tuple[str, bool]:
+    def _exec_write_sync(
+        self, path_str: str, content: str, host: str | None, *, source: Path | None = None,
+    ) -> tuple[str, bool]:
         if not path_str.strip():
             return "error: empty path", True
         target = self._normalize_host(host)
         out_bytes = content.encode("utf-8")
-        label = path_str if target is None else f"{target}:{path_str}"
-        err_msg = self._write_bytes(path_str, out_bytes, target)
+        if target is None:
+            count = content.count("\n") + content.count("\r") - content.count("\r\n")
+            count += int(bool(content) and not content.endswith(("\n", "\r")))
+            message = f"Wrote {path_str} atomically ({len(out_bytes)} bytes, {count} lines)."
+            path = Path(path_str)
+            return self._local.replace(path, out_bytes, None, source=source or path.resolve(), message=message), False
+        label = f"{target}:{path_str}"
+        err_msg = self._write_remote(path_str, out_bytes, target)
         if err_msg:
             return f"write error ({label}): {err_msg}", True
         return f"Wrote {label} atomically ({len(out_bytes)} bytes, {content.count(chr(10)) + 1} lines).", False
@@ -955,7 +963,46 @@ class ToolExecutor:
                 await term.wait_output(timeout_s)
             return self._render_terminal(term, term.take(), tag), False
 
-    async def execute(self, tool_name: str, args: dict[str, Any], tag: str) -> tuple[str, bool]:
+    async def _apply_local_set(self, group: LocalChangeSet, tag: str) -> tuple[str, bool]:
+        if self.allowed_tools is not None and any(kind not in self.allowed_tools for kind, _ in group.mutations):
+            return "error: document change includes a disallowed tool", True
+        if len(group.mutations) == 1:
+            kind, args = group.mutations[0]
+            return await self.execute(kind, args, tag, planned=group.source)
+
+        path = group.mutations[0][1]["path"]
+        calls: list[Hunks] = []
+        for kind, args in group.mutations:
+            if kind != "edit" or args["path"] != path or "_parse_error" in args:
+                return f"edit error ({path}): conflicting writes, aliases or invalid arguments. No changes applied.", True
+            hunks, error = self._parse_edit_hunks(args)
+            if error or not hunks:
+                return f"{error or 'error: empty edit'}. No changes applied to {path}.", True
+            calls.append(hunks)
+        try:
+            result = await self._local.call(self._edit_local, path, calls, planned=group.source)
+        except (OSError, ValueError, RuntimeError) as exc:
+            return f"edit error ({path}): {exc}", True
+        if not result[1]:
+            self._recent_bash.clear()
+        return result
+
+    async def execute_local_set(
+        self, group: LocalChangeSet, kind: str, args: dict[str, Any], tag: str
+    ) -> tuple[str, bool]:
+        if group.task is None:
+            group.task = asyncio.create_task(self._apply_local_set(group, tag))
+        result = await group.task
+        if kind.lower() == "read":
+            return await self.execute(kind, args, tag, planned=group.source)
+        # The first edit gets the full snippet. Do not repeat it for every sibling.
+        if args is not group.mutations[0][1] and not result[1]:
+            return result[0].split("\n", 1)[0], False
+        return result
+
+    async def execute(
+        self, tool_name: str, args: dict[str, Any], tag: str, *, planned: Path | None = None,
+    ) -> tuple[str, bool]:
         if "_parse_error" in args:
             return f"error: {args['_parse_error']}", True
         name = (tool_name or "").strip().lower()
@@ -963,40 +1010,37 @@ class ToolExecutor:
             allowed = ", ".join(sorted(self.allowed_tools))
             return f"error: tool {tool_name!r} is not allowed in this read-only subagent (available: {allowed})", True
         try:
-            if name == "read":
-                return await asyncio.to_thread(
-                    self._exec_read_sync,
-                    str(args.get("path") or ""),
-                    self._parse_int(args.get("offset"), 1, "offset"),
-                    self._parse_int(args.get("limit"), 200, "limit"),
-                    args.get("host"),
-                    tag,
-                )
-            if name == "edit":
-                path_str = str(args.get("path") or "")
-                if not path_str.strip():
-                    return "error: empty path", True
-                hunks, parse_err = self._parse_edit_hunks(args)
-                if parse_err is not None or hunks is None:
-                    return parse_err or "error: invalid edit arguments", True
-                host = args.get("host")
-                async with self._path_lock(path_str, host):
-                    out, is_err = await asyncio.to_thread(self._exec_edit_sync, path_str, hunks, host)
-                if not is_err:
-                    self._recent_bash.clear()
-                return out, is_err
-            if name == "write":
-                path_str = str(args.get("path") or "")
-                if not path_str.strip():
-                    return "error: empty path", True
-                host = args.get("host")
-                async with self._path_lock(path_str, host):
-                    out, is_err = await asyncio.to_thread(
-                        self._exec_write_sync,
-                        path_str,
-                        str(args.get("content") or ""),
-                        host,
+            if name in ("read", "edit", "write"):
+                path_str = args.get("path")
+                if not isinstance(path_str, str) or not path_str.strip():
+                    return "error: expected a non-empty path string", True
+                host = self._normalize_host(args.get("host"))
+                if name == "read":
+                    offset = self._parse_int(args.get("offset"), 1, "offset")
+                    limit = self._parse_int(args.get("limit"), 200, "limit")
+                    if host is None:
+                        return await self._local.call(
+                            self._local.read_window, path_str, max(1, offset or 1), max(1, min(500, limit or 200)),
+                            _READ_LINE_CAP, lambda result: self.spill_if_needed(result, tag), planned=planned,
+                        )
+                    return await asyncio.to_thread(self._exec_read_sync, path_str, offset, limit, host, tag)
+                if name == "edit":
+                    hunks, parse_err = self._parse_edit_hunks(args)
+                    if parse_err is not None or hunks is None:
+                        return parse_err or "error: invalid edit arguments", True
+                    fn, value = self._exec_edit_sync, hunks
+                else:
+                    content = args.get("content")
+                    if not isinstance(content, str):
+                        return "error: content must be a string", True
+                    fn, value = self._exec_write_sync, content
+                if host is None:
+                    out, is_err = await self._local.call(
+                        fn, path_str, value, None, overwrite=name == "write", planned=planned,
                     )
+                else:
+                    async with self._path_lock(path_str, host):
+                        out, is_err = await asyncio.to_thread(fn, path_str, value, host)
                 if not is_err:
                     self._recent_bash.clear()
                 return out, is_err
