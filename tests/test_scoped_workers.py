@@ -52,7 +52,7 @@ def _reply(text=None, tool_calls=None, *, cost=0.001, **extra):
 
 
 def test_version_and_daybreak_public_diff_critic_check(tmp_path):
-    assert __version__ == "0.9.2-rc2"
+    assert __version__ == "0.9.3-oracle"
     sub_def = next(t for t in MESH_TOOL_DEFS if t["name"] == "subagent")
     props = sub_def["parameters"]["properties"]
     assert set(props.keys()) == {"prompt", "max_turns", "mode", "scope"}

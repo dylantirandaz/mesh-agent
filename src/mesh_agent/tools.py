@@ -504,6 +504,10 @@ class ToolExecutor:
         self._latest_snapshots: dict[tuple[str, str], bytes | None] = {}
         self._orig_snapshot_bytes = 0
         self._latest_snapshot_bytes = 0
+        self._checkpoint_active = False
+        self._checkpoint_snapshots: dict[tuple[str, str], bytes | None] = {}
+        self._checkpoint_snapshot_bytes = 0
+        self._since_checkpoint_mods: dict[tuple[str, str], None] = {}
 
     @staticmethod
     def _format_target(host: str, path: str) -> str:
@@ -554,6 +558,9 @@ class ToolExecutor:
             return False
         return self._is_local_scratch(path_str)
 
+    def _is_oracle_artifact(self, target: str | None, path_str: str) -> bool:
+        return target is None and _is_under_dir(path_str, os.path.realpath(str(self.out_dir / "oracles")))
+
     def _record_read(self, host: str | None, path_str: str) -> None:
         path = path_str.strip()
         if not path:
@@ -597,14 +604,32 @@ class ToolExecutor:
         if not path:
             return
         norm_host = self._normalize_host(host)
-        if self._is_worker_scratch_only(norm_host, path):
+        if self._is_worker_scratch_only(norm_host, path) or self._is_oracle_artifact(norm_host, path):
             return
         key = self._telemetry_key(norm_host, path)
         with self._track_lock:
             self._modified_paths.pop(key, None)
             self._modified_paths[key] = None
             self._store_snapshot_locked(self._orig_snapshots, "_orig_snapshot_bytes", key, orig_bytes, overwrite=False)
+            if self._checkpoint_active:
+                self._since_checkpoint_mods.pop(key, None)
+                self._since_checkpoint_mods[key] = None
+                self._store_snapshot_locked(
+                    self._checkpoint_snapshots, "_checkpoint_snapshot_bytes", key, orig_bytes, overwrite=False
+                )
             self._store_snapshot_locked(self._latest_snapshots, "_latest_snapshot_bytes", key, new_bytes, overwrite=True)
+
+    def checkpoint_modifications(self) -> None:
+        """Mark current modified-file state as the baseline for a subsequent incremental diff."""
+        with self._track_lock:
+            self._checkpoint_active = True
+            self._checkpoint_snapshots = dict(self._latest_snapshots)
+            self._checkpoint_snapshot_bytes = self._latest_snapshot_bytes
+            self._since_checkpoint_mods.clear()
+
+    def has_modifications_since_checkpoint(self) -> bool:
+        with self._track_lock:
+            return bool(self._since_checkpoint_mods)
 
     def merge_tracking_from(self, other: ToolExecutor) -> None:
         """Roll up mechanical read/modified paths and first-touch snapshots from a child executor."""
@@ -622,14 +647,21 @@ class ToolExecutor:
                 self._modified_paths[key] = None
                 if key in origs:
                     self._store_snapshot_locked(self._orig_snapshots, "_orig_snapshot_bytes", key, origs[key], overwrite=False)
+                if self._checkpoint_active:
+                    self._since_checkpoint_mods.pop(key, None)
+                    self._since_checkpoint_mods[key] = None
+                    if key in origs:
+                        self._store_snapshot_locked(
+                            self._checkpoint_snapshots, "_checkpoint_snapshot_bytes", key, origs[key], overwrite=False
+                        )
                 if key in latests:
                     self._store_snapshot_locked(self._latest_snapshots, "_latest_snapshot_bytes", key, latests[key], overwrite=True)
 
-    def build_unified_diffs(self, *, max_chars: int = 12_000) -> str:
-        """Build bounded unified diffs for all files modified via edit/write."""
+    def build_unified_diffs(self, *, max_chars: int = 12_000, since_checkpoint: bool = False) -> str:
+        """Build bounded unified diffs for all files modified via edit/write (or only since checkpoint)."""
         with self._track_lock:
-            mods = list(self._modified_paths)
-            origs = dict(self._orig_snapshots)
+            mods = list(self._since_checkpoint_mods if since_checkpoint else self._modified_paths)
+            origs = dict(self._checkpoint_snapshots if since_checkpoint else self._orig_snapshots)
             latests = dict(self._latest_snapshots)
         blocks: list[str] = []
         for key in mods:

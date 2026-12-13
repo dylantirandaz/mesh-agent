@@ -351,11 +351,13 @@ async def test_blind_falsify_skips_shard1_when_no_edit_write_and_caps_read_repul
     agent = MeshAgent(llm=llm, emit=lambda _: None, session_dir=tmp_path / "sessions")
     assert await agent.run("Inspect targets and submit finding", asyncio.Event()) is True
 
-    # No edit/write -> Shard 1 skipped at $0, ONLY Shard 2 runs!
-    assert len(shard_prompts) == 1
-    assert "Blind Coverage-Guided Verification" in shard_prompts[0]
-    assert "none (bash-only edits are not tracked)" in shard_prompts[0]
-    read_only_line = next(ln for ln in shard_prompts[0].splitlines() if "Files already read with 0 edits" in ln)
+    # No edit/write -> bv1 runs Live Claim Verification alongside bv2 Coverage-Guided Verification (capped at 40 reads)!
+    assert len(shard_prompts) == 2
+    claim_p = next(p for p in shard_prompts if "Blind Live Claim Verification" in p)
+    cov_p = next(p for p in shard_prompts if "Blind Coverage-Guided Verification" in p)
+    assert "Attack complete." in claim_p
+    assert "none (bash-only edits are not tracked)" in cov_p
+    read_only_line = next(ln for ln in cov_p.splitlines() if "Files already read with 0 edits" in ln)
     included = [f for f in files if str(f) in read_only_line]
     assert len(included) == BLIND_FALSIFY_READ_CAP
 
@@ -693,10 +695,10 @@ async def test_blind_shard_wrapup_uses_blind_prompt_and_clean_exit_with_zero_ext
     llm = WrapupBlindLLM()
     agent = MeshAgent(llm=llm, emit=lambda _: None, session_dir=tmp_path / "sessions")
     assert await agent.run("Verify svc.py", asyncio.Event()) is True
-    # Blind shard hit max_turns=2 -> got BLIND_WRAPUP_PROMPT -> returned NO_REPRODUCIBLE_GAP -> 0 extra parent turns!
+    # Blind shards hit max_turns=2 -> got BLIND_WRAPUP_PROMPT -> returned NO_REPRODUCIBLE_GAP -> 0 extra parent turns!
     assert llm.parent_turns == 2
-    assert len(shard_sys_prompts) == 1 and BLIND_CLEAN_TOKEN in shard_sys_prompts[0]
-    assert wrapup_prompts == [BLIND_WRAPUP_PROMPT]
+    assert len(shard_sys_prompts) == 2 and all(BLIND_CLEAN_TOKEN in p for p in shard_sys_prompts)
+    assert wrapup_prompts == [BLIND_WRAPUP_PROMPT, BLIND_WRAPUP_PROMPT]
 
 
 async def test_round_robin_read_repulsion_prevents_single_host_crowd_out_and_normalizes_user_at_host(tmp_path, monkeypatch):
