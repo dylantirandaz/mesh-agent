@@ -65,7 +65,8 @@ def _reply(text=None, tool_calls=None, *, truncated=False, input_tok=100, cost=0
 # ----- 1. Pruning & Verbatim v0.9.0-rc1 Subagent Contract Verification -----
 
 
-def test_rc3_preserves_rc1_subagent_schema_and_prompts_verbatim_and_drops_pruned_features(tmp_path):
+def test_rc3_preserves_rc1_subagent_schema_and_prompts_verbatim_and_drops_pruned_features(tmp_path, monkeypatch):
+    monkeypatch.setenv("MESH_BLIND_FALSIFY", "0")
     # Dropped features must NOT exist in rc3.
     assert not hasattr(agent_mod, "PRE_EXIT_GATE_PROMPT")
     assert not hasattr(agent_mod, "SUBAGENT_RESUME_BONUS")
@@ -110,7 +111,8 @@ def test_rc3_preserves_rc1_subagent_schema_and_prompts_verbatim_and_drops_pruned
 # ----- 2. Graceful Subagent max_turns Wrap-Up + Countdown Hints + subagentOutputCap -----
 
 
-async def test_rc3_subagent_countdown_hints_and_graceful_wrapup_ignores_tool_calls(tmp_path):
+async def test_rc3_subagent_countdown_hints_and_graceful_wrapup_ignores_tool_calls(tmp_path, monkeypatch):
+    monkeypatch.setenv("MESH_BLIND_FALSIFY", "0")
     target = tmp_path / "svc.py"
     target.write_text("line1\nline2\n", encoding="utf-8")
     sub_histories = []

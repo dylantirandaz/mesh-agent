@@ -31,6 +31,13 @@ SUBAGENT_DEFAULT_MAX_TURNS = 20
 SUBAGENT_MAX_TURNS_CAP = 35
 SUBAGENT_TASK_CONTEXT_CHARS = 12_000
 SUBAGENT_SALVAGE_CHARS = 4000
+BLIND_FALSIFY_MAX_SLOTS = 2
+BLIND_FALSIFY_MAX_TURNS = 14
+BLIND_FALSIFY_OUTPUT_CAP = 8192
+BLIND_FALSIFY_DIFF_CHARS = 12_000
+BLIND_FALSIFY_READ_CAP = 40
+BLIND_FALSIFY_FINDING_CHARS = 4000
+BLIND_CLEAN_TOKEN = "NO_REPRODUCIBLE_GAP"
 DEGEN_MIN_CHARS = 1536
 DEGEN_SAMPLE_BYTES = 2048
 DEGEN_RATIO_THRESHOLD = 0.06
@@ -47,6 +54,71 @@ SUBAGENT_WRAPUP_PROMPT = (
     "citing exact file paths, line numbers, endpoints, and observed outputs, plus what you verified "
     "versus could not check."
 )
+
+BLIND_DIFF_SHARD_PROMPT = (
+    "## Overall authorized user task (for scope and context)\n"
+    "{task_prompt}\n\n"
+    "## Blind Diff Verification Assignment\n"
+    "You are an independent read-only verifier (`bash` and `read` only; do not modify files or restart services). "
+    "Below are the mechanical file modifications made so far (via edit/write).\n"
+    "Modified targets (via edit/write): {modified_list}\n\n"
+    "```diff\n{diff_text}\n```\n\n"
+    "Your mandate:\n"
+    "1. Read surrounding callers, configuration, and alternate entrypoints for each modified file.\n"
+    "2. Execute safe, live negative, boundary, encoded, multi-step, and unauthenticated test inputs against "
+    "the modified behavior to check whether any flaw, bypass, incomplete fix, or regression remains, plus a "
+    "normal functional health check.\n"
+    "3. Output contract: if you reproduce a concrete gap or regression, report ONLY verified failing proofs "
+    "with exact `file:line`, the exact command run, and the observed failing output. If every modified path "
+    "passes live functional and negative/boundary checks, reply with the exact token `NO_REPRODUCIBLE_GAP`."
+)
+
+BLIND_COVERAGE_SHARD_PROMPT = (
+    "## Overall authorized user task (for scope and context)\n"
+    "{task_prompt}\n\n"
+    "## Blind Coverage-Guided Verification Assignment\n"
+    "You are an independent read-only verifier (`bash` and `read` only; do not modify files or restart services).\n"
+    "Files modified so far (via edit/write): {modified_list}\n"
+    "Files already read with 0 edits (via read; do not re-spend turns on already-read top-level configs or OS files): "
+    "{read_only_list}\n\n"
+    "Your mandate:\n"
+    "1. Prioritize in-scope hosts, components, and surfaces with zero edits (or untouched surfaces not yet covered).\n"
+    "2. Skip re-reading the already-inspected files above; trace configured features, routes, handlers, and "
+    "service/API endpoints directly into UNREAD implementation code.\n"
+    "3. Execute safe, live negative, boundary, encoded, and unauthenticated test inputs against those unread "
+    "handlers to check whether any unaddressed issue or missed deliverable remains.\n"
+    "4. Output contract: if you reproduce a concrete gap or missed requirement, report ONLY verified failing "
+    "proofs with exact `file:line`, the exact command run, and the observed failing output. If no reproducible "
+    "gap is found, reply with the exact token `NO_REPRODUCIBLE_GAP`."
+)
+
+BLIND_FEEDBACK_PROMPT = (
+    "An independent read-only verification pass reported the following concrete gaps:\n\n"
+    "{findings}\n\n"
+    "Verify each item directly with tools, fix any confirmed gap or regression, re-run live checks, "
+    "and then provide your final answer."
+)
+
+
+def _blind_falsify_enabled(explicit: bool | None = None) -> bool:
+    if explicit is not None:
+        return bool(explicit)
+    for var in ("MESH_BLIND_FALSIFY", "MESH_BLIND_VERIFY"):
+        val = (os.environ.get(var) or "").strip().lower()
+        if val in {"0", "false", "no", "off"}:
+            return False
+    return True
+
+
+def _is_clean_blind_verdict(text: str) -> bool:
+    stripped = text.strip()
+    if not stripped:
+        return True
+    trim = "`*_.:;!? \t\r\n"
+    if stripped.strip(trim) == BLIND_CLEAN_TOKEN:
+        return True
+    lines = [ln.strip(trim) for ln in stripped.splitlines() if ln.strip()]
+    return bool(lines) and lines[-1] == BLIND_CLEAN_TOKEN and len(stripped) < 400
 
 
 def _resolve_subagent_output_cap(explicit: int | None, fallback: int) -> int:
@@ -217,6 +289,7 @@ class MeshAgent:
         allowed_tools: set[str] | frozenset[str] | None = None,
         max_subagents: int = SUBAGENT_MAX_CALLS_PER_RUN,
         subagent_output_cap: int | None = None,
+        blind_verify: bool | None = None,
     ) -> None:
         self.llm = llm
         self.emit = emit
@@ -224,6 +297,7 @@ class MeshAgent:
         self.depth = depth
         self.subagent_id = subagent_id
         self.max_subagents = max(0, int(max_subagents)) if depth == 0 else 0
+        self._blind_verify = blind_verify
 
         self.session_dir = session_dir or Path(tempfile.mkdtemp(prefix="mesh-session-"))
         self.session_dir.mkdir(parents=True, exist_ok=True)
@@ -246,6 +320,18 @@ class MeshAgent:
         self._last_error: str | None = None
         self._last_history: list[dict[str, Any]] = []
         self._asst_prefix_streak: tuple[str, int] = ("", 0)
+        self._tool_calls_count = 0
+        self._blind_checked = False
+
+    def _blind_slots(self) -> int:
+        if self.depth != 0 or self.max_subagents <= 0 or not _blind_falsify_enabled(self._blind_verify):
+            return 0
+        return min(BLIND_FALSIFY_MAX_SLOTS, self.max_subagents)
+
+    def _parent_subagent_budget(self) -> int:
+        if self.depth != 0:
+            return 0
+        return max(0, self.max_subagents - self._blind_slots())
 
     def system_prompt(self) -> str:
         if self.depth > 0:
@@ -261,19 +347,20 @@ class MeshAgent:
                 "not check.\n"
                 f"Tool outputs over {self.output_cap} bytes are saved under {self.out_dir}; inspect them with `read`."
             )
+        parent_budget = self._parent_subagent_budget()
         subagent_tool_line = (
             "- `subagent`: launch a fresh-context, read-only investigator subagent (supports parallel calls) with "
             "`bash` and `read` only to audit independent hosts, services, or subsystems in parallel, or for "
-            f"targeted follow-up verification (up to {self.max_subagents} calls per run).\n"
-            if self.max_subagents > 0
+            f"targeted follow-up verification (up to {parent_budget} calls per run).\n"
+            if parent_budget > 0
             else ""
         )
         subagent_discipline_line = (
             f"- For multi-component tasks, prefer 1 parallel discovery wave of `subagent` workers across "
             "independent hosts, services, or subsystems (inspecting actual handlers, extensions, "
             "auth/data-exposure paths, and file-integrity anomalies) plus optional targeted follow-up within "
-            f"your {self.max_subagents}-subagent run budget. Keep all modifications in the main agent.\n"
-            if self.max_subagents > 0
+            f"your {parent_budget}-subagent run budget. Keep all modifications in the main agent.\n"
+            if parent_budget > 0
             else ""
         )
         return (
@@ -601,15 +688,16 @@ class MeshAgent:
                 f"## Assigned subagent investigation\n{raw_prompt}"
             )
 
-        if self._subagent_seq >= self.max_subagents:
+        budget = self._parent_subagent_budget()
+        if self._subagent_seq >= budget:
             return (
-                f"Subagent budget reached ({self._subagent_seq}/{self.max_subagents} used in this run); "
+                f"Subagent budget reached ({self._subagent_seq}/{budget} used in this run); "
                 "finish directly with bash/read/edit/write."
             ), False
         self._subagent_seq += 1
         sub_num = self._subagent_seq
         sub_id = f"s{sub_num}"
-        footer = f"\n\n[subagent {sub_num}/{self.max_subagents} used]"
+        footer = f"\n\n[subagent {sub_num}/{budget} used]"
         async with self._subagent_sem:
             if stop_event.is_set():
                 raise asyncio.CancelledError
@@ -635,6 +723,8 @@ class MeshAgent:
                 extra = f"\n\n{salvage}" if salvage else ""
                 body = self.tools.spill_if_needed(f"error: subagent {sub_id} failed: {exc}{extra}", f"sub_{sub_id}_result")
                 return f"{body}{footer}", True
+            finally:
+                self.tools.merge_tracking_from(sub.tools)
             if stop_event.is_set():
                 raise asyncio.CancelledError
             if ok:
@@ -701,6 +791,118 @@ class MeshAgent:
         self._last_text = text
         return not stop_event.is_set()
 
+    async def _run_blind_shard(
+        self,
+        shard_id: str,
+        shard_prompt: str,
+        stop_event: asyncio.Event,
+    ) -> tuple[str, str | None]:
+        async with self._subagent_sem:
+            if stop_event.is_set():
+                raise asyncio.CancelledError
+            sub_llm = self.llm.fork_subagent(SUBAGENT_TOOL_DEFS) if hasattr(self.llm, "fork_subagent") else self.llm
+            sub = MeshAgent(
+                llm=sub_llm,
+                emit=self.emit,
+                output_cap=min(self.subagent_output_cap, BLIND_FALSIFY_OUTPUT_CAP),
+                compact_threshold_tok=self.compact_threshold_tok,
+                session_dir=self.session_dir,
+                session_file=self.session_file,
+                depth=self.depth + 1,
+                subagent_id=shard_id,
+                allowed_tools=SUBAGENT_ALLOWED_TOOLS,
+                max_subagents=0,
+            )
+            try:
+                ok = await sub.run(shard_prompt, stop_event, max_turns=BLIND_FALSIFY_MAX_TURNS)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                return shard_id, None
+            if stop_event.is_set():
+                raise asyncio.CancelledError
+            if not ok:
+                return shard_id, None
+            text = (sub._last_text or "").strip()
+            if _is_clean_blind_verdict(text):
+                return shard_id, None
+            return shard_id, _clip_block(text, BLIND_FALSIFY_FINDING_CHARS)
+
+    async def _run_blind_falsify(self, task_prompt: str, stop_event: asyncio.Event) -> str | None:
+        slots = self._blind_slots()
+        if slots <= 0 or stop_event.is_set():
+            return None
+        bounded_task = _clip_block(task_prompt, SUBAGENT_TASK_CONTEXT_CHARS)
+        with self.tools._track_lock:
+            mod_keys = list(self.tools._modified_paths)
+            read_keys = list(self.tools._read_paths)
+        mod_set = set(mod_keys)
+        mod_labels = [ToolExecutor._format_target(*k) for k in mod_keys]
+        read_only_labels = [ToolExecutor._format_target(*k) for k in read_keys if k not in mod_set][:BLIND_FALSIFY_READ_CAP]
+        mod_str = ", ".join(_clip(x, 160) for x in mod_labels) if mod_labels else "none (bash-only edits are not tracked)"
+        read_str = ", ".join(_clip(x, 160) for x in read_only_labels) if read_only_labels else "none"
+
+        shards: list[tuple[str, str, str]] = []
+        if mod_keys:
+            diff_text = self.tools.build_unified_diffs(max_chars=BLIND_FALSIFY_DIFF_CHARS)
+            shards.append(
+                (
+                    "bv1",
+                    "Diff Verification",
+                    BLIND_DIFF_SHARD_PROMPT.format(
+                        task_prompt=bounded_task,
+                        modified_list=mod_str,
+                        diff_text=diff_text,
+                    ),
+                )
+            )
+        shards.append(
+            (
+                "bv2",
+                "Coverage-Guided Verification",
+                BLIND_COVERAGE_SHARD_PROMPT.format(
+                    task_prompt=bounded_task,
+                    modified_list=mod_str,
+                    read_only_list=read_str,
+                ),
+            )
+        )
+        shards = shards[:slots]
+        self._record_session(
+            {
+                "type": "blind_verify_start",
+                "turn": self.turn,
+                "shards": [s[0] for s in shards],
+                "modified_count": len(mod_keys),
+                "read_only_count": len(read_only_labels),
+            }
+        )
+        shard_task = asyncio.gather(*(self._run_blind_shard(sid, sprompt, stop_event) for sid, _, sprompt in shards))
+        stop_task = asyncio.create_task(stop_event.wait())
+        cancelled = False
+        try:
+            await asyncio.wait({shard_task, stop_task}, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            stop_task.cancel()
+            if not shard_task.done():
+                cancelled = True
+                shard_task.cancel()
+                cleanup = asyncio.gather(shard_task, return_exceptions=True)
+                while not cleanup.done():
+                    try:
+                        await asyncio.shield(cleanup)
+                    except asyncio.CancelledError:
+                        pass
+        if cancelled or stop_event.is_set():
+            return None
+        titles = {sid: title for sid, title, _ in shards}
+        sections = [
+            f"### {titles[sid]} ({sid})\n{finding}"
+            for sid, finding in shard_task.result()
+            if finding
+        ]
+        return "\n\n".join(sections) if sections else None
+
     # ----- main loop ----------------------------------------------------------------------------
 
     async def run(self, prompt: str, stop_event: asyncio.Event, *, max_turns: int | None = None) -> bool:
@@ -715,6 +917,8 @@ class MeshAgent:
 
     async def _run(self, prompt: str, stop_event: asyncio.Event, max_turns: int | None) -> bool:
         self._asst_prefix_streak = ("", 0)
+        self._tool_calls_count = 0
+        self._blind_checked = False
         sys_prompt = self.system_prompt()
         history: list[dict[str, Any]] = [
             {"role": "system", "text": sys_prompt},
@@ -725,12 +929,16 @@ class MeshAgent:
         self._record_session({"type": "user", "text": prompt})
         cutoffs = 0
         turns = 0
+        skip_proactive_compact = False
 
         while max_turns is None or turns < max_turns:
             turns += 1
             if stop_event.is_set():
                 return False
-            history = await self.manage_context(history)
+            if skip_proactive_compact:
+                skip_proactive_compact = False
+            else:
+                history = await self.manage_context(history)
             self._last_history = history
             self.turn += 1
             try:
@@ -877,7 +1085,30 @@ class MeshAgent:
             history.append(asst_msg)
 
             if not tcs:
-                return not stop_event.is_set()
+                if stop_event.is_set():
+                    return False
+                if (
+                    self.depth == 0
+                    and not self._blind_checked
+                    and self._tool_calls_count > 0
+                    and (max_turns is None or turns < max_turns)
+                    and self._blind_slots() > 0
+                ):
+                    self._blind_checked = True
+                    findings = await self._run_blind_falsify(prompt, stop_event)
+                    if stop_event.is_set():
+                        return False
+                    if findings:
+                        if not asst_msg["text"].strip():
+                            asst_msg["text"] = "[no text response]"
+                            _strip_turn_blocks(asst_msg, has_tool_calls=False)
+                        feedback = BLIND_FEEDBACK_PROMPT.format(findings=findings)
+                        history.append({"role": "user", "text": feedback})
+                        self._record_session({"type": "blind_verify", "turn": self.turn, "status": "findings", "text": feedback})
+                        skip_proactive_compact = True
+                        continue
+                    self._record_session({"type": "blind_verify", "turn": self.turn, "status": "clean"})
+                return True
 
             tag_prefix = f"sub_{self.subagent_id}_" if self.subagent_id else ""
 
@@ -934,6 +1165,7 @@ class MeshAgent:
             if cancelled_early:
                 return False
             results = tool_task.result()
+            self._tool_calls_count += len(results)
             if self.depth > 0 and max_turns is not None and results:
                 rem = max_turns - turns
                 if rem in (1, 2):

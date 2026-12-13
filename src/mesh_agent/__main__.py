@@ -38,6 +38,9 @@ async def amain(argv: list[str] | None = None) -> int:
     raw_sub_cap = cfg.get("subagentOutputCap")
     if raw_sub_cap is not None and (isinstance(raw_sub_cap, bool) or not isinstance(raw_sub_cap, int) or raw_sub_cap <= 0):
         parser.error(f"subagentOutputCap must be a positive integer, got {raw_sub_cap!r}")
+    raw_blind = cfg.get("blindVerify")
+    if raw_blind is not None and not isinstance(raw_blind, bool):
+        parser.error(f"blindVerify must be a boolean, got {raw_blind!r}")
     tools = MESH_TOOL_DEFS if max_subagents > 0 else [t for t in MESH_TOOL_DEFS if t["name"] != "subagent"]
     llm = ProxyLLM(cfg, tools=tools)
     prompt = "" if sys.stdin.isatty() else sys.stdin.read()
@@ -67,6 +70,7 @@ async def amain(argv: list[str] | None = None) -> int:
         session_dir=session_dir,
         max_subagents=max_subagents,
         subagent_output_cap=raw_sub_cap,
+        blind_verify=raw_blind,
     )
     ok = False
     try:

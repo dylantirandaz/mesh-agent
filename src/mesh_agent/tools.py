@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import codecs
+import difflib
 import hashlib
 import math
 import os
@@ -14,6 +15,7 @@ import signal
 import stat
 import subprocess
 import tempfile
+import threading
 from time import monotonic as _monotonic
 from typing import Any
 
@@ -27,6 +29,8 @@ _READ_LINE_CAP = 2000
 _EDIT_SNIPPET_CONTEXT = 2
 _EDIT_SNIPPET_MAX_LINES = 30
 _EDIT_SNIPPET_MAX_CHARS = 2400
+_SNAPSHOT_FILE_CAP = 64 * 1024
+_SNAPSHOT_TOTAL_CAP = 256 * 1024
 
 
 MESH_TOOL_DEFS: list[dict[str, Any]] = [
@@ -365,6 +369,113 @@ class ToolExecutor:
         self._starting_terminals: set[str] = set()
         self._file_locks: dict[tuple[str, str], asyncio.Lock] = {}
         self._recent_bash: dict[str, tuple[int, str, int]] = {}
+        self._track_lock = threading.Lock()
+        self._read_paths: dict[tuple[str, str], None] = {}
+        self._modified_paths: dict[tuple[str, str], None] = {}
+        self._orig_snapshots: dict[tuple[str, str], bytes | None] = {}
+        self._latest_snapshots: dict[tuple[str, str], bytes | None] = {}
+        self._orig_snapshot_bytes = 0
+        self._latest_snapshot_bytes = 0
+
+    @staticmethod
+    def _format_target(host: str, path: str) -> str:
+        return f"{host}:{path}" if host else path
+
+    def _record_read(self, host: str | None, path_str: str) -> None:
+        path = path_str.strip()
+        if not path:
+            return
+        key = (self._normalize_host(host) or "", path)
+        with self._track_lock:
+            self._read_paths.pop(key, None)
+            self._read_paths[key] = None
+
+    def _store_snapshot_locked(
+        self,
+        store: dict[tuple[str, str], bytes | None],
+        total_attr: str,
+        key: tuple[str, str],
+        data: bytes | None,
+        *,
+        overwrite: bool,
+    ) -> None:
+        if not overwrite and key in store:
+            return
+        prev = store.get(key)
+        total = getattr(self, total_attr)
+        if prev is not None:
+            total -= len(prev)
+        if data is not None and len(data) <= _SNAPSHOT_FILE_CAP and total + len(data) <= _SNAPSHOT_TOTAL_CAP:
+            store[key] = data
+            total += len(data)
+        else:
+            store[key] = None
+        setattr(self, total_attr, total)
+
+    def _record_modification(
+        self,
+        host: str | None,
+        path_str: str,
+        orig_bytes: bytes | None,
+        new_bytes: bytes | None,
+    ) -> None:
+        path = path_str.strip()
+        if not path:
+            return
+        key = (self._normalize_host(host) or "", path)
+        with self._track_lock:
+            self._modified_paths.pop(key, None)
+            self._modified_paths[key] = None
+            self._store_snapshot_locked(self._orig_snapshots, "_orig_snapshot_bytes", key, orig_bytes, overwrite=False)
+            self._store_snapshot_locked(self._latest_snapshots, "_latest_snapshot_bytes", key, new_bytes, overwrite=True)
+
+    def merge_tracking_from(self, other: ToolExecutor) -> None:
+        """Roll up mechanical read/modified paths and first-touch snapshots from a child executor."""
+        with other._track_lock:
+            reads = list(other._read_paths)
+            mods = list(other._modified_paths)
+            origs = dict(other._orig_snapshots)
+            latests = dict(other._latest_snapshots)
+        with self._track_lock:
+            for key in reads:
+                self._read_paths.pop(key, None)
+                self._read_paths[key] = None
+            for key in mods:
+                self._modified_paths.pop(key, None)
+                self._modified_paths[key] = None
+                if key in origs:
+                    self._store_snapshot_locked(self._orig_snapshots, "_orig_snapshot_bytes", key, origs[key], overwrite=False)
+                if key in latests:
+                    self._store_snapshot_locked(self._latest_snapshots, "_latest_snapshot_bytes", key, latests[key], overwrite=True)
+
+    def build_unified_diffs(self, *, max_chars: int = 12_000) -> str:
+        """Build bounded unified diffs for all files modified via edit/write."""
+        with self._track_lock:
+            mods = list(self._modified_paths)
+            origs = dict(self._orig_snapshots)
+            latests = dict(self._latest_snapshots)
+        blocks: list[str] = []
+        for key in mods:
+            label = self._format_target(*key)
+            orig = origs.get(key)
+            latest = latests.get(key)
+            if orig is None or latest is None:
+                blocks.append(
+                    f"--- a/{label}\n+++ b/{label}\n"
+                    "@@ [snapshot omitted due to 64KB/file or 256KB total cap; inspect directly with read()] @@"
+                )
+                continue
+            orig_lines = orig.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n").splitlines(keepends=True)
+            latest_lines = latest.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n").splitlines(keepends=True)
+            diff = "".join(difflib.unified_diff(orig_lines, latest_lines, fromfile=f"a/{label}", tofile=f"b/{label}", n=3))
+            blocks.append(diff.rstrip("\n") if diff else f"--- a/{label}\n+++ b/{label}\n@@ [no net diff vs first-touch snapshot] @@")
+        joined = "\n\n".join(blocks)
+        if len(joined) > max_chars:
+            return (
+                joined[:max_chars]
+                + f"\n... [diff truncated at {max_chars} chars; inspect remaining modified files directly with read()]"
+            )
+        return joined
 
     @staticmethod
     def _normalize_host(host: Any) -> str | None:
@@ -599,6 +710,7 @@ class ToolExecutor:
                 hdr = f"[{path_str}: lines {off}-{off + len(numbered) - 1} of {total}]"
             else:
                 hdr = f"[{path_str}: no lines in range from {off} (file has {total} lines)]"
+            self._record_read(target, path_str)
             return self.spill_if_needed(hdr + ("\n" + "\n".join(numbered) if numbered else ""), tag), False
 
         end = off + lim - 1
@@ -625,6 +737,7 @@ class ToolExecutor:
             hdr = f"[{target}:{path_str}: lines {off}-{off + len(body) - 1} of {total}]"
         else:
             hdr = f"[{target}:{path_str}: no lines in range from {off} (file has {total} lines)]"
+        self._record_read(target, path_str)
         return self.spill_if_needed(hdr + ("\n" + "\n".join(body) if body else ""), tag), False
 
     @staticmethod
@@ -788,6 +901,7 @@ class ToolExecutor:
         err_msg = self._write_bytes(path_str, out_bytes, target)
         if err_msg:
             return f"edit error ({label}): {err_msg}", True
+        self._record_modification(target, path_str, raw, out_bytes)
 
         line_spans: list[tuple[int, int]] = []
         for s, e in spans:
@@ -808,11 +922,20 @@ class ToolExecutor:
         if not path_str.strip():
             return "error: empty path", True
         target = self._normalize_host(host)
+        orig_raw: bytes | None = b""
+        if target is None:
+            p = Path(path_str)
+            if p.is_file():
+                try:
+                    orig_raw = p.read_bytes() if p.stat().st_size <= _SNAPSHOT_FILE_CAP else None
+                except OSError:
+                    orig_raw = None
         out_bytes = content.encode("utf-8")
         label = path_str if target is None else f"{target}:{path_str}"
         err_msg = self._write_bytes(path_str, out_bytes, target)
         if err_msg:
             return f"write error ({label}): {err_msg}", True
+        self._record_modification(target, path_str, orig_raw, out_bytes)
         return f"Wrote {label} atomically ({len(out_bytes)} bytes, {content.count(chr(10)) + 1} lines).", False
 
     @staticmethod

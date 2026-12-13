@@ -949,7 +949,8 @@ def test_trimmed_outputs_with_repeated_provider_call_ids_keep_distinct_artifacts
     assert [ref.read_text(encoding="utf-8") for ref in refs] == ["P" * 2000, "Q" * 2000]
 
 
-async def test_compaction_waits_for_new_entries_instead_of_running_every_turn(tmp_path):
+async def test_compaction_waits_for_new_entries_instead_of_running_every_turn(tmp_path, monkeypatch):
+    monkeypatch.setenv("MESH_BLIND_FALSIFY", "0")
     note = tmp_path / "note.txt"
     note.write_text("hello", encoding="utf-8")
     turns = 14
@@ -1069,7 +1070,8 @@ async def test_run_outcome_and_tools_closed_on_every_exit_path(tmp_path, monkeyp
     assert closed == 1
 
 
-async def test_agent_retries_once_with_forced_compaction_on_400_overflow(tmp_path):
+async def test_agent_retries_once_with_forced_compaction_on_400_overflow(tmp_path, monkeypatch):
+    monkeypatch.setenv("MESH_BLIND_FALSIFY", "0")
     big_file = tmp_path / "big.txt"
     big_file.write_text(("A" * 100 + "\n") * 30, encoding="utf-8")
     calls = 0
@@ -1738,7 +1740,8 @@ def test_fork_subagent_inherits_full_effort_and_isolates_state(parent_effort):
     assert "subagent" in [t["name"] for t in parent.tools]
 
 
-async def test_subagent_read_only_tool_restriction_spill_tag_and_usage_accounting(tmp_path):
+async def test_subagent_read_only_tool_restriction_spill_tag_and_usage_accounting(tmp_path, monkeypatch):
+    monkeypatch.setenv("MESH_BLIND_FALSIFY", "0")
     note = tmp_path / "app.py"
     note.write_text("SECRET_LINE = 42\n" * 600, encoding="utf-8")  # >4KB to force spill when output_cap=4096
 
@@ -1831,7 +1834,8 @@ async def test_subagent_read_only_tool_restriction_spill_tag_and_usage_accountin
     assert any(r["type"] == "message" and r["text"] == "Audit found SECRET_LINE = 42 in app.py" for r in sub_records)
 
 
-async def test_subagent_errors_never_emit_stdout_error_or_poison_cost(tmp_path):
+async def test_subagent_errors_never_emit_stdout_error_or_poison_cost(tmp_path, monkeypatch):
+    monkeypatch.setenv("MESH_BLIND_FALSIFY", "0")
     class FailingSubLLM:
         def __init__(self):
             self.parent_turn = 0
@@ -1918,6 +1922,7 @@ async def test_subagent_errors_never_emit_stdout_error_or_poison_cost(tmp_path):
 
 
 async def test_subagent_concurrency_cap_max_turns_clamp_and_stop_cancellation(tmp_path, monkeypatch):
+    monkeypatch.setenv("MESH_BLIND_FALSIFY", "0")
     from mesh_agent.agent import SUBAGENT_MAX_CONCURRENCY, SUBAGENT_MAX_TURNS_CAP
 
     active = 0
@@ -2000,7 +2005,8 @@ async def test_subagent_concurrency_cap_max_turns_clamp_and_stop_cancellation(tm
     assert await asyncio.wait_for(spawned[0].wait(), timeout=2.0) != 0
 
 
-def test_system_prompt_exp3_parent_and_readonly_subagent(tmp_path):
+def test_system_prompt_exp3_parent_and_readonly_subagent(tmp_path, monkeypatch):
+    monkeypatch.setenv("MESH_BLIND_FALSIFY", "0")
     parent_p = MeshAgent(llm=FakeLLM([]), emit=lambda _: None, session_dir=tmp_path / "s").system_prompt()
     assert "`subagent`" in parent_p
     assert "Before finishing, verify each material assumption" in parent_p
@@ -2033,11 +2039,12 @@ def test_parent_cancel_propagates_to_forked_subagent_llms():
 # ----- v0.9.0-rc1 tests ---------------------------------------------------------------------
 
 
-def test_version_is_091_rc3():
-    assert __version__ == "0.9.1-rc3"
+def test_version_is_092_blind():
+    assert __version__ == "0.9.2-blind"
 
 
-async def test_no_pre_exit_skeptic_on_long_run(tmp_path):
+async def test_no_pre_exit_skeptic_on_long_run(tmp_path, monkeypatch):
+    monkeypatch.setenv("MESH_BLIND_FALSIFY", "0")
     note = tmp_path / "a.txt"
     note.write_text("hi", encoding="utf-8")
 
@@ -2063,7 +2070,8 @@ async def test_no_pre_exit_skeptic_on_long_run(tmp_path):
     assert llm.fork_count == 0
 
 
-async def test_subagent_budget_cap_atomic_across_parallel_waves_and_footer(tmp_path):
+async def test_subagent_budget_cap_atomic_across_parallel_waves_and_footer(tmp_path, monkeypatch):
+    monkeypatch.setenv("MESH_BLIND_FALSIFY", "0")
     class BudgetLLM:
         def __init__(self):
             self.parent_turn = 0
@@ -2159,7 +2167,8 @@ async def test_cli_max_subagents_zero_disables_subagent_tool(tmp_path, monkeypat
     assert seen_tools == [["bash", "read", "edit", "write", "terminal"]]
 
 
-async def test_depth1_subagent_inherits_authorized_task_context_and_salvages_trail_on_failure(tmp_path):
+async def test_depth1_subagent_inherits_authorized_task_context_and_salvages_trail_on_failure(tmp_path, monkeypatch):
+    monkeypatch.setenv("MESH_BLIND_FALSIFY", "0")
     target = tmp_path / "handler.php"
     target.write_text("<?php echo 'secret_finding_here'; ?>\n", encoding="utf-8")
     seen_sub_prompts = []
