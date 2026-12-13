@@ -44,10 +44,14 @@ SUBAGENT_TASK_CONTEXT_CHARS = 12_000
 SUBAGENT_SALVAGE_CHARS = 4000
 BLIND_FALSIFY_MAX_SLOTS = 2
 BLIND_FALSIFY_MAX_TURNS = 14
+BLIND_FALSIFY_CYCLE2_MAX_TURNS = 10
+BLIND_FALSIFY_DEFAULT_MAX_CYCLES = 2
 BLIND_FALSIFY_OUTPUT_CAP = 8192
 BLIND_FALSIFY_DIFF_CHARS = 12_000
 BLIND_FALSIFY_READ_CAP = 40
 BLIND_FALSIFY_FINDING_CHARS = 4000
+BLIND_CLAIM_EXCERPT_CHARS = 1500
+ORACLE_LIST_CAP = 20
 BLIND_CLEAN_TOKEN = "NO_REPRODUCIBLE_GAP"
 DEGEN_MIN_CHARS = 1536
 DEGEN_SAMPLE_BYTES = 2048
@@ -79,16 +83,57 @@ BLIND_DIFF_SHARD_PROMPT = (
     "## Blind Diff Verification Assignment\n"
     "You are an independent read-only verifier (`bash`, `read`, and `search` only; do not modify files or restart services). "
     "Below are the mechanical file modifications made so far (via edit/write).\n"
-    "Modified targets (via edit/write): {modified_list}\n\n"
+    "Modified targets (via edit/write): {modified_list}\n"
+    "Reusable verification scripts (inspect and replay safely if relevant): {oracle_list}\n\n"
     "```diff\n{diff_text}\n```\n\n"
     "Your mandate:\n"
     "1. Read surrounding callers, configuration, and alternate entrypoints for each modified file.\n"
-    "2. Execute safe, live negative, boundary, encoded, multi-step, and unauthenticated test inputs against "
-    "the modified behavior to check whether any flaw, bypass, incomplete fix, or regression remains, plus a "
-    "normal functional health check.\n"
+    "2. Replay any relevant reusable verification scripts above and execute safe, live negative, boundary, "
+    "encoded, multi-step, and unauthenticated test inputs against the modified behavior to check whether any "
+    "flaw, bypass, incomplete fix, or regression remains, plus a normal functional health check.\n"
     "3. Output contract: if you reproduce a concrete gap or regression, report ONLY verified failing proofs "
     "with exact `file:line`, the exact command run, and the observed failing output. If every modified path "
     "passes live functional and negative/boundary checks, reply with the exact token `NO_REPRODUCIBLE_GAP`."
+)
+
+BLIND_CYCLE2_DIFF_PROMPT = (
+    "## Overall authorized user task (for scope and context)\n"
+    "{task_prompt}\n\n"
+    "## Blind Post-Fix Re-Verification Assignment (Cycle 2)\n"
+    "You are an independent read-only verifier (`bash` and `read` only; do not modify files or restart services). "
+    "Below are ONLY the newly modified file changes applied after an earlier verification pass.\n"
+    "Newly modified targets (via edit/write): {modified_list}\n"
+    "Reusable verification scripts (inspect and replay safely if relevant): {oracle_list}\n\n"
+    "```diff\n{diff_text}\n```\n\n"
+    "Your mandate:\n"
+    "1. Replay any relevant reusable verification scripts above and inspect the updated code paths.\n"
+    "2. Execute targeted safe live negative, boundary, encoded, alternate-path, and functional checks strictly "
+    "against the newly modified behavior to confirm no bypass, incomplete fix, or regression remains.\n"
+    "3. Output contract: if you reproduce a concrete remaining gap or regression, report ONLY verified failing "
+    "proofs with exact `file:line`, the exact command run, and the observed failing output. If all newly modified "
+    "paths pass live checks, reply with the exact token `NO_REPRODUCIBLE_GAP`."
+)
+
+BLIND_CLAIM_SHARD_PROMPT = (
+    "## Overall authorized user task (for scope and context)\n"
+    "{task_prompt}\n\n"
+    "## Blind Live Claim Verification Assignment\n"
+    "You are an independent read-only verifier (`bash` and `read` only; do not modify files or restart services). "
+    "No files were modified via `edit`/`write` (either this is an investigation/submission task or changes were "
+    "made via shell commands).\n"
+    "Reusable verification scripts (inspect and replay safely if relevant): {oracle_list}\n\n"
+    "Concise summary of claimed outcomes or deliverables to verify independently (do NOT trust prose; verify "
+    "against live system state, actual files, and executable checks):\n"
+    "{claims_excerpt}\n\n"
+    "Your mandate:\n"
+    "1. Independently verify every concrete claimed outcome, artifact, reported value, submission, or "
+    "shell-applied change against live execution, files, or service responses rather than trusting the summary.\n"
+    "2. Replay any relevant reusable verification scripts above and execute safe live functional and "
+    "negative/boundary checks to confirm the claimed deliverables actually hold.\n"
+    "3. Output contract: if any claimed outcome is unverified, inaccurate, incomplete, or fails live checks, "
+    "report ONLY verified failing proofs with exact `file:line` or target, the exact command run, and the "
+    "observed failing output. If all claimed outcomes are independently verified against live state, reply "
+    "with the exact token `NO_REPRODUCIBLE_GAP`."
 )
 
 BLIND_COVERAGE_SHARD_PROMPT = (
@@ -97,6 +142,7 @@ BLIND_COVERAGE_SHARD_PROMPT = (
     "## Blind Coverage-Guided Verification Assignment\n"
     "You are an independent read-only verifier (`bash`, `read`, and `search` only; do not modify files or restart services).\n"
     "Files modified so far (via edit/write): {modified_list}\n"
+    "Reusable verification scripts (inspect and replay safely if relevant): {oracle_list}\n"
     "Files already read with 0 edits (via read; do not re-spend turns on already-read top-level configs or OS files): "
     "{read_only_list}\n\n"
     "Your mandate:\n"
@@ -116,6 +162,20 @@ BLIND_FEEDBACK_PROMPT = (
     "Verify each item directly with tools, fix any confirmed gap or regression, re-run live checks, "
     "and then provide your final answer."
 )
+
+
+def _blind_max_cycles(explicit: int | None = None) -> int:
+    if explicit is not None:
+        if isinstance(explicit, bool):
+            raise ValueError(f"blind_max_cycles must be an integer, got {explicit!r}")
+        return max(0, min(BLIND_FALSIFY_DEFAULT_MAX_CYCLES, int(explicit)))
+    raw = (os.environ.get("MESH_BLIND_MAX_CYCLES") or "").strip()
+    if raw:
+        try:
+            return max(0, min(BLIND_FALSIFY_DEFAULT_MAX_CYCLES, int(raw)))
+        except ValueError:
+            pass
+    return BLIND_FALSIFY_DEFAULT_MAX_CYCLES
 
 
 def _blind_falsify_enabled(explicit: bool | None = None) -> bool:
@@ -345,6 +405,7 @@ class MeshAgent:
         max_subagents: int = SUBAGENT_MAX_CALLS_PER_RUN,
         subagent_output_cap: int | None = None,
         blind_verify: bool | None = None,
+        blind_max_cycles: int | None = None,
         file_locks: dict[tuple[str, str], asyncio.Lock] | None = None,
         subagent_mode: str = "inspect",
         subagent_scope: str | None = None,
@@ -359,6 +420,7 @@ class MeshAgent:
         self.subagent_scope = subagent_scope
         self.max_subagents = max(0, int(max_subagents)) if depth == 0 else 0
         self._blind_verify = blind_verify
+        self._blind_max_cycles = blind_max_cycles
 
         self.session_dir = session_dir or Path(tempfile.mkdtemp(prefix="mesh-session-"))
         self.session_dir.mkdir(parents=True, exist_ok=True)
@@ -391,11 +453,49 @@ class MeshAgent:
         self._asst_prefix_streak: tuple[str, int] = ("", 0)
         self._tool_calls_count = 0
         self._blind_checked = False
+        self._blind_cycles_done = 0
+        self._blind_c1_had_findings = False
 
     def _blind_slots(self) -> int:
-        if self.depth != 0 or self.max_subagents <= 0 or not _blind_falsify_enabled(self._blind_verify):
+        if (
+            self.depth != 0
+            or self.max_subagents <= 0
+            or not _blind_falsify_enabled(self._blind_verify)
+            or _blind_max_cycles(self._blind_max_cycles) <= 0
+        ):
             return 0
         return min(BLIND_FALSIFY_MAX_SLOTS, self.max_subagents)
+
+    def _discover_oracles(self) -> list[str]:
+        """List reusable verification scripts saved under $MESH_OUT_DIR/oracles/ (parent and workers)."""
+        roots = [self.out_dir / "oracles"]
+        try:
+            for child in sorted(self.out_dir.iterdir()):
+                if child.is_dir() and child.name.startswith("sub_"):
+                    roots.append(child / "oracles")
+        except OSError:
+            pass
+        found: list[str] = []
+        base = os.path.realpath(str(self.out_dir))
+        for root in roots:
+            if not root.is_dir():
+                continue
+            try:
+                for entry in sorted(root.rglob("*")):
+                    if len(found) >= ORACLE_LIST_CAP:
+                        return found
+                    if entry.name.startswith(".") or not entry.is_file():
+                        continue
+                    real = os.path.realpath(str(entry))
+                    try:
+                        if os.path.commonpath([base, real]) != base:
+                            continue
+                    except ValueError:
+                        continue
+                    found.append(str(entry))
+            except OSError:
+                continue
+        return found
 
     def _parent_subagent_budget(self) -> int:
         if self.depth != 0:
@@ -417,8 +517,8 @@ class MeshAgent:
                 return (
                     f"You are a scope-fenced worker subagent assigned exclusively to scope `{self.subagent_scope}`. "
                     "You have `bash`, `read`, `search`, `edit`, and `write`. "
-                    "Only modify target files and services within your assigned scope; put temporary verification "
-                    "scripts under `$TMPDIR` or `$MESH_OUT_DIR`. "
+                    "Only modify target files and services within your assigned scope; put reusable non-destructive "
+                    "verification scripts under `$MESH_OUT_DIR/oracles/` (or temporary scratch files under `$TMPDIR`). "
                     "Do not stop at the first issue or at top-level configuration files: trace enabled routes, "
                     "extensions, and core request, account, file, and data handlers to their implementations. "
                     "For every edit, verify both normal service health and a concrete negative or boundary input "
@@ -483,7 +583,9 @@ class MeshAgent:
             "- Do not repeat an approach or command that already failed or gave the same output unless something "
             "relevant changed; batch independent read-only checks in parallel and avoid unnecessary `sleep` waits.\n"
             "- Verify outcomes instead of assuming them: confirm actions or changes took effect (and, when modifying "
-            "services, that they remain healthy).\n"
+            "services, that they remain healthy). For repeatable checks, save reusable non-destructive verification "
+            f"scripts under {self.out_dir / 'oracles'} (via `$MESH_OUT_DIR/oracles/`) so they can be re-run cheaply "
+            "after changes.\n"
             "- Before finishing, verify each material assumption—including that untouched code or components in "
             "scope need no action—against their actual implementation rather than filenames, listings, or config "
             "summaries.\n"
@@ -950,6 +1052,8 @@ class MeshAgent:
         shard_id: str,
         shard_prompt: str,
         stop_event: asyncio.Event,
+        *,
+        max_turns: int = BLIND_FALSIFY_MAX_TURNS,
     ) -> tuple[str, str | None]:
         async with self._subagent_sem:
             if stop_event.is_set():
@@ -972,7 +1076,7 @@ class MeshAgent:
                 isolate_tmpdir=True,
             )
             try:
-                ok = await sub.run(shard_prompt, stop_event, max_turns=BLIND_FALSIFY_MAX_TURNS)
+                ok = await sub.run(shard_prompt, stop_event, max_turns=max_turns)
             except asyncio.CancelledError:
                 raise
             except Exception:
@@ -986,57 +1090,117 @@ class MeshAgent:
                 return shard_id, None
             return shard_id, _clip_block(text, BLIND_FALSIFY_FINDING_CHARS)
 
-    async def _run_blind_falsify(self, task_prompt: str, stop_event: asyncio.Event) -> str | None:
+    async def _run_blind_falsify(
+        self,
+        task_prompt: str,
+        stop_event: asyncio.Event,
+        *,
+        claims_text: str = "",
+        cycle: int = 1,
+    ) -> str | None:
         slots = self._blind_slots()
         if slots <= 0 or stop_event.is_set():
             return None
         bounded_task = _clip_block(task_prompt, SUBAGENT_TASK_CONTEXT_CHARS)
-        with self.tools._track_lock:
-            mod_keys = list(self.tools._modified_paths)
-            read_keys = list(self.tools._read_paths)
-        mod_set = set(mod_keys)
-        mod_labels = [ToolExecutor._format_target(*k) for k in mod_keys]
-        read_only_keys = _select_round_robin_paths([k for k in read_keys if k not in mod_set], BLIND_FALSIFY_READ_CAP)
-        read_only_labels = [ToolExecutor._format_target(*k) for k in read_only_keys]
-        mod_str = ", ".join(_clip(x, 160) for x in mod_labels) if mod_labels else "none (bash-only edits are not tracked)"
-        read_str = ", ".join(_clip(x, 160) for x in read_only_labels) if read_only_labels else "none"
+        oracle_paths = self._discover_oracles()
+        oracle_str = ", ".join(_clip(p, 180) for p in oracle_paths) if oracle_paths else "none"
 
-        shards: list[tuple[str, str, str]] = []
-        if mod_keys:
-            diff_text = self.tools.build_unified_diffs(max_chars=BLIND_FALSIFY_DIFF_CHARS)
+        shards: list[tuple[str, str, str, int]] = []
+        if cycle == 2:
+            with self.tools._track_lock:
+                new_mod_keys = list(self.tools._since_checkpoint_mods)
+            if not new_mod_keys:
+                return None
+            mod_labels = [ToolExecutor._format_target(*k) for k in new_mod_keys]
+            mod_str = ", ".join(_clip(x, 160) for x in mod_labels)
+            diff_text = self.tools.build_unified_diffs(max_chars=BLIND_FALSIFY_DIFF_CHARS, since_checkpoint=True)
             shards.append(
                 (
-                    "bv1",
-                    "Diff Verification",
-                    BLIND_DIFF_SHARD_PROMPT.format(
+                    "bv1_c2",
+                    "Post-Fix Re-Verification",
+                    BLIND_CYCLE2_DIFF_PROMPT.format(
                         task_prompt=bounded_task,
                         modified_list=mod_str,
+                        oracle_list=oracle_str,
                         diff_text=diff_text,
                     ),
+                    BLIND_FALSIFY_CYCLE2_MAX_TURNS,
                 )
             )
-        shards.append(
-            (
-                "bv2",
-                "Coverage-Guided Verification",
-                BLIND_COVERAGE_SHARD_PROMPT.format(
-                    task_prompt=bounded_task,
-                    modified_list=mod_str,
-                    read_only_list=read_str,
-                ),
+            mod_count = len(new_mod_keys)
+            read_only_count = 0
+        else:
+            with self.tools._track_lock:
+                mod_keys = list(self.tools._modified_paths)
+                read_keys = list(self.tools._read_paths)
+            mod_set = set(mod_keys)
+            mod_labels = [ToolExecutor._format_target(*k) for k in mod_keys]
+            read_only_keys = _select_round_robin_paths(
+                [k for k in read_keys if k not in mod_set], BLIND_FALSIFY_READ_CAP
             )
-        )
-        shards = shards[:slots]
+            read_only_labels = [ToolExecutor._format_target(*k) for k in read_only_keys]
+            mod_str = ", ".join(_clip(x, 160) for x in mod_labels) if mod_labels else "none (bash-only edits are not tracked)"
+            read_str = ", ".join(_clip(x, 160) for x in read_only_labels) if read_only_labels else "none"
+            if mod_keys:
+                diff_text = self.tools.build_unified_diffs(max_chars=BLIND_FALSIFY_DIFF_CHARS)
+                shards.append(
+                    (
+                        "bv1",
+                        "Diff Verification",
+                        BLIND_DIFF_SHARD_PROMPT.format(
+                            task_prompt=bounded_task,
+                            modified_list=mod_str,
+                            oracle_list=oracle_str,
+                            diff_text=diff_text,
+                        ),
+                        BLIND_FALSIFY_MAX_TURNS,
+                    )
+                )
+            else:
+                excerpt = _clip_block(claims_text.strip(), BLIND_CLAIM_EXCERPT_CHARS) if claims_text.strip() else "(no draft summary provided)"
+                shards.append(
+                    (
+                        "bv1",
+                        "Live Claim Verification",
+                        BLIND_CLAIM_SHARD_PROMPT.format(
+                            task_prompt=bounded_task,
+                            oracle_list=oracle_str,
+                            claims_excerpt=excerpt,
+                        ),
+                        BLIND_FALSIFY_MAX_TURNS,
+                    )
+                )
+            shards.append(
+                (
+                    "bv2",
+                    "Coverage-Guided Verification",
+                    BLIND_COVERAGE_SHARD_PROMPT.format(
+                        task_prompt=bounded_task,
+                        modified_list=mod_str,
+                        oracle_list=oracle_str,
+                        read_only_list=read_str,
+                    ),
+                    BLIND_FALSIFY_MAX_TURNS,
+                )
+            )
+            shards = shards[:slots]
+            mod_count = len(mod_keys)
+            read_only_count = len(read_only_labels)
+
         self._record_session(
             {
                 "type": "blind_verify_start",
+                "cycle": cycle,
                 "turn": self.turn,
                 "shards": [s[0] for s in shards],
-                "modified_count": len(mod_keys),
-                "read_only_count": len(read_only_labels),
+                "modified_count": mod_count,
+                "read_only_count": read_only_count,
+                "oracle_count": len(oracle_paths),
             }
         )
-        shard_task = asyncio.gather(*(self._run_blind_shard(sid, sprompt, stop_event) for sid, _, sprompt in shards))
+        shard_task = asyncio.gather(
+            *(self._run_blind_shard(sid, sprompt, stop_event, max_turns=mt) for sid, _, sprompt, mt in shards)
+        )
         stop_task = asyncio.create_task(stop_event.wait())
         cancelled = False
         try:
@@ -1054,7 +1218,7 @@ class MeshAgent:
                         pass
         if cancelled or stop_event.is_set():
             return None
-        titles = {sid: title for sid, title, _ in shards}
+        titles = {sid: title for sid, title, _, _ in shards}
         sections = [
             f"### {titles[sid]} ({sid})\n{finding}"
             for sid, finding in shard_task.result()
@@ -1079,6 +1243,8 @@ class MeshAgent:
         self._asst_prefix_streak = ("", 0)
         self._tool_calls_count = 0
         self._blind_checked = False
+        self._blind_cycles_done = 0
+        self._blind_c1_had_findings = False
         sys_prompt = self.system_prompt()
         history: list[dict[str, Any]] = [
             {"role": "system", "text": sys_prompt},
@@ -1247,27 +1413,49 @@ class MeshAgent:
             if not tcs:
                 if stop_event.is_set():
                     return False
+                max_cycles = _blind_max_cycles(self._blind_max_cycles)
+                next_cycle = 0
                 if (
                     self.depth == 0
-                    and not self._blind_checked
                     and self._tool_calls_count > 0
                     and (max_turns is None or turns < max_turns)
                     and self._blind_slots() > 0
                 ):
+                    if self._blind_cycles_done == 0 and max_cycles >= 1:
+                        next_cycle = 1
+                    elif (
+                        self._blind_cycles_done == 1
+                        and max_cycles >= 2
+                        and self._blind_c1_had_findings
+                        and self.tools.has_modifications_since_checkpoint()
+                    ):
+                        next_cycle = 2
+                if next_cycle > 0:
+                    self._blind_cycles_done = next_cycle
                     self._blind_checked = True
-                    findings = await self._run_blind_falsify(prompt, stop_event)
+                    findings = await self._run_blind_falsify(
+                        prompt,
+                        stop_event,
+                        claims_text=asst_msg["text"],
+                        cycle=next_cycle,
+                    )
                     if stop_event.is_set():
                         return False
                     if findings:
+                        if next_cycle == 1:
+                            self._blind_c1_had_findings = True
+                            self.tools.checkpoint_modifications()
                         if not asst_msg["text"].strip():
                             asst_msg["text"] = "[no text response]"
                             _strip_turn_blocks(asst_msg, has_tool_calls=False)
                         feedback = BLIND_FEEDBACK_PROMPT.format(findings=findings)
                         history.append({"role": "user", "text": feedback})
-                        self._record_session({"type": "blind_verify", "turn": self.turn, "status": "findings", "text": feedback})
+                        self._record_session(
+                            {"type": "blind_verify", "cycle": next_cycle, "turn": self.turn, "status": "findings", "text": feedback}
+                        )
                         skip_proactive_compact = True
                         continue
-                    self._record_session({"type": "blind_verify", "turn": self.turn, "status": "clean"})
+                    self._record_session({"type": "blind_verify", "cycle": next_cycle, "turn": self.turn, "status": "clean"})
                 return True
 
             tag_prefix = f"sub_{self.subagent_id}_" if self.subagent_id else ""

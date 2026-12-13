@@ -41,6 +41,9 @@ async def amain(argv: list[str] | None = None) -> int:
     raw_blind = cfg.get("blindVerify")
     if raw_blind is not None and not isinstance(raw_blind, bool):
         parser.error(f"blindVerify must be a boolean, got {raw_blind!r}")
+    raw_cycles = cfg.get("blindMaxCycles")
+    if raw_cycles is not None and (isinstance(raw_cycles, bool) or not isinstance(raw_cycles, int) or raw_cycles < 0):
+        parser.error(f"blindMaxCycles must be a non-negative integer, got {raw_cycles!r}")
     tools = MESH_TOOL_DEFS if max_subagents > 0 else [t for t in MESH_TOOL_DEFS if t["name"] != "subagent"]
     llm = ProxyLLM(cfg, tools=tools)
     prompt = "" if sys.stdin.isatty() else sys.stdin.read()
@@ -71,6 +74,7 @@ async def amain(argv: list[str] | None = None) -> int:
         max_subagents=max_subagents,
         subagent_output_cap=raw_sub_cap,
         blind_verify=raw_blind,
+        blind_max_cycles=raw_cycles,
     )
     ok = False
     try:

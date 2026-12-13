@@ -42,7 +42,7 @@ async def test_v092_rc1_workers_roll_up_diffs_and_reads_into_6plus2_blind_falsif
     monkeypatch.delenv("MESH_BLIND_VERIFY", raising=False)
     monkeypatch.delenv("MESH_SUBAGENT_OUTPUT_CAP", raising=False)
 
-    assert __version__ == "0.9.3-search"
+    assert __version__ == "0.9.3-rc1"
 
     svc_a = tmp_path / "svc_a"
     svc_b = tmp_path / "svc_b"
@@ -145,11 +145,13 @@ async def test_v092_rc1_workers_roll_up_diffs_and_reads_into_6plus2_blind_falsif
     assert agent.subagent_output_cap == 8192
     assert await agent.run("Harden svc_a and svc_b", asyncio.Event()) is True
 
-    # Both bv1 and bv2 ran; neither received parent's excuse prose!
-    assert len(shard_prompts) == 2
+    # Cycle 1 ran bv1 + bv2, and post-fix edit triggered Cycle 2 bv1_c2 (clean -> 0 extra parent turns); zero excuse prose leaked!
+    assert len(shard_prompts) == 3
     assert all("SECRET_EXCUSE_DO_NOT_LEAK" not in sp for sp in shard_prompts)
     diff_prompt = next(p for p in shard_prompts if "Blind Diff Verification" in p)
     cov_prompt = next(p for p in shard_prompts if "Blind Coverage-Guided Verification" in p)
+    c2_prompt = next(p for p in shard_prompts if "Blind Post-Fix Re-Verification Assignment (Cycle 2)" in p)
+    assert "+    return x.lower() != 'bad'" in c2_prompt
     # bv1 received worker A's exact unified diff of app_a.py and ZERO mention of probe_a.py scratch script!
     assert "-    return True" in diff_prompt
     assert "+    return x != 'bad'" in diff_prompt
@@ -215,10 +217,13 @@ async def test_v092_rc1_attack_symmetry_worker_scratch_script_keeps_shard1_skipp
     llm = AttackABLLM()
     agent = MeshAgent(llm=llm, emit=lambda _: None, session_dir=tmp_path / "sessions")
     assert await agent.run("Assess authorized host web01", asyncio.Event()) is True
-    # Only bv2 ran (bv1 skipped at $0 because scratch script did NOT pollute _modified_paths), and 0 extra parent turns!
-    assert len(shard_prompts) == 1
-    assert "Blind Coverage-Guided Verification" in shard_prompts[0]
-    assert "none (bash-only edits are not tracked)" in shard_prompts[0]
+    # Zero target edits (scratch script excluded) -> bv1 runs Live Claim Verification + bv2 runs Coverage-Guided Verification, 0 extra parent turns!
+    assert len(shard_prompts) == 2
+    claim_p = next(p for p in shard_prompts if "Blind Live Claim Verification" in p)
+    cov_p = next(p for p in shard_prompts if "Blind Coverage-Guided Verification" in p)
+    assert "Submitted verified value." in claim_p
+    assert "none (bash-only edits are not tracked)" in cov_p
+    assert "check_target.py" not in cov_p
     assert llm.parent_turn == 2
 
 

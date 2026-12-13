@@ -1,1 +1,1 @@
-__version__ = "0.9.3-search"
+__version__ = "0.9.3-rc1"
