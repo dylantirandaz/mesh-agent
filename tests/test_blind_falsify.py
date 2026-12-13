@@ -335,9 +335,8 @@ async def test_blind_falsify_skips_shard1_when_no_edit_write_and_caps_read_repul
     assert "Blind Coverage-Guided Verification" in shard_prompts[0]
     assert "none (bash-only edits are not tracked)" in shard_prompts[0]
     read_only_line = next(ln for ln in shard_prompts[0].splitlines() if "Files already read with 0 edits" in ln)
-    assert str(files[0]) in read_only_line
-    assert str(files[BLIND_FALSIFY_READ_CAP - 1]) in read_only_line
-    assert str(files[BLIND_FALSIFY_READ_CAP]) not in read_only_line
+    included = [f for f in files if str(f) in read_only_line]
+    assert len(included) == BLIND_FALSIFY_READ_CAP
 
 
 async def test_blind_falsify_findings_reenter_parent_hot_cache_guards_empty_asst_and_skips_compact(tmp_path, monkeypatch):

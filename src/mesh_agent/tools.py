@@ -29,6 +29,7 @@ _READ_LINE_CAP = 2000
 _EDIT_SNIPPET_CONTEXT = 2
 _EDIT_SNIPPET_MAX_LINES = 30
 _EDIT_SNIPPET_MAX_CHARS = 2400
+_SUBAGENT_MODES = ("inspect", "worker")
 _SNAPSHOT_FILE_CAP = 64 * 1024
 _SNAPSHOT_TOTAL_CAP = 256 * 1024
 
@@ -136,20 +137,31 @@ MESH_TOOL_DEFS: list[dict[str, Any]] = [
     {
         "name": "subagent",
         "description": (
-            "Launch a fresh-context, read-only investigator subagent with access only to bash and read "
-            "(parallel calls are supported). Use it to inspect separate services, hosts, or codebases "
-            "in parallel, or to independently audit your work before finishing."
+            "Launch a fresh-context subagent (parallel calls are supported). Default mode='inspect' is "
+            "read-only with bash and read only to inspect separate services, hosts, or codebases in parallel, "
+            "or to independently audit your work before finishing. Optional mode='worker' grants bash, read, "
+            "edit, and write fenced to a required non-overlapping scope (SSH host or local directory) for "
+            "end-to-end audit, edits, and live verification."
         ),
         "parameters": {
             "type": "object",
             "properties": {
                 "prompt": {
                     "type": "string",
-                    "description": "Self-contained investigation or verification task for the subagent.",
+                    "description": "Self-contained investigation, implementation, or verification task for the subagent.",
                 },
                 "max_turns": {
                     "type": "integer",
-                    "description": "Maximum turns for the subagent (default 20, max 35).",
+                    "description": "Maximum turns for the subagent (default 20 for inspect, 25 for worker; max 35).",
+                },
+                "mode": {
+                    "type": "string",
+                    "enum": list(_SUBAGENT_MODES),
+                    "description": "Execution mode: 'inspect' (default, read-only) or 'worker' (scope-fenced read/write).",
+                },
+                "scope": {
+                    "type": "string",
+                    "description": "Required for mode='worker': non-overlapping SSH host or local directory path.",
                 },
             },
             "required": ["prompt"],
@@ -159,6 +171,43 @@ MESH_TOOL_DEFS: list[dict[str, Any]] = [
 
 SUBAGENT_ALLOWED_TOOLS: frozenset[str] = frozenset({"bash", "read"})
 SUBAGENT_TOOL_DEFS: list[dict[str, Any]] = [t for t in MESH_TOOL_DEFS if t["name"] in SUBAGENT_ALLOWED_TOOLS]
+SUBAGENT_WORKER_ALLOWED_TOOLS: frozenset[str] = frozenset({"bash", "read", "edit", "write"})
+SUBAGENT_WORKER_TOOL_DEFS: list[dict[str, Any]] = [t for t in MESH_TOOL_DEFS if t["name"] in SUBAGENT_WORKER_ALLOWED_TOOLS]
+
+
+def _normalize_scope_host(host: str) -> str:
+    s = host.strip()
+    if "@" in s:
+        s = s.rsplit("@", 1)[1]
+    return s.lower()
+
+
+def _parse_scope(scope: str) -> tuple[str, str]:
+    """Classify and normalize a worker scope as ('local', realpath) or ('host', normalized_host)."""
+    s = scope.strip()
+    if s in (".", "..") or "/" in s or "\\" in s or s.startswith("~") or os.path.isabs(s):
+        return "local", os.path.realpath(os.path.expanduser(s))
+    return "host", _normalize_scope_host(s)
+
+
+def _is_under_dir(path_str: str, root_real: str) -> bool:
+    target_real = os.path.realpath(path_str)
+    try:
+        return os.path.commonpath([target_real, root_real]) == root_real
+    except ValueError:
+        return False
+
+
+def _scopes_collide(a: tuple[str, str], b: tuple[str, str]) -> bool:
+    if a[0] != b[0]:
+        return False
+    if a[0] == "host":
+        return a[1] == b[1]
+    try:
+        common = os.path.commonpath([a[1], b[1]])
+    except ValueError:
+        return False
+    return common == a[1] or common == b[1]
 
 
 def _kill_group(proc: asyncio.subprocess.Process) -> None:
@@ -360,6 +409,9 @@ class ToolExecutor:
         out_dir: Path,
         output_cap: int = 16384,
         allowed_tools: set[str] | frozenset[str] | None = None,
+        file_locks: dict[tuple[str, str], asyncio.Lock] | None = None,
+        write_scope: str | None = None,
+        isolate_tmpdir: bool = False,
     ) -> None:
         self.out_dir = out_dir
         self.out_dir.mkdir(parents=True, exist_ok=True)
@@ -367,8 +419,12 @@ class ToolExecutor:
         self.allowed_tools = frozenset(allowed_tools) if allowed_tools is not None else None
         self._terminals: dict[str, _Terminal] = {}
         self._starting_terminals: set[str] = set()
-        self._file_locks: dict[tuple[str, str], asyncio.Lock] = {}
+        self._file_locks: dict[tuple[str, str], asyncio.Lock] = file_locks if file_locks is not None else {}
         self._recent_bash: dict[str, tuple[int, str, int]] = {}
+        self._isolate_tmpdir = bool(isolate_tmpdir)
+        self._write_scope_label = write_scope.strip() if isinstance(write_scope, str) and write_scope.strip() else None
+        # Mechanical Python-level edit/write scope fence (note: bash itself is not kernel-sandboxed).
+        self.write_scope: tuple[str, str] | None = _parse_scope(self._write_scope_label) if self._write_scope_label else None
         self._track_lock = threading.Lock()
         self._read_paths: dict[tuple[str, str], None] = {}
         self._modified_paths: dict[tuple[str, str], None] = {}
@@ -381,11 +437,51 @@ class ToolExecutor:
     def _format_target(host: str, path: str) -> str:
         return f"{host}:{path}" if host else path
 
+    @staticmethod
+    def _telemetry_key(host: str | None, path_str: str) -> tuple[str, str]:
+        return (host or "", os.path.realpath(path_str) if not host else posixpath.normpath(path_str))
+
+    def _is_local_scratch(self, path_str: str) -> bool:
+        roots = [os.path.realpath(str(self.out_dir))]
+        tmp_candidates = [os.path.realpath(tempfile.gettempdir())]
+        if os.name == "posix":
+            tmp_candidates.append(os.path.realpath("/tmp"))
+        for tmp_root in dict.fromkeys(tmp_candidates):
+            # Permit general /tmp scratch scripts unless the worker's local scope itself lives inside tmp.
+            if self.write_scope is None or self.write_scope[0] == "host" or not _is_under_dir(self.write_scope[1], tmp_root):
+                roots.append(tmp_root)
+        return any(_is_under_dir(path_str, r) for r in roots)
+
+    def _check_write_scope(self, path_str: str, target: str | None) -> str | None:
+        if self.write_scope is None:
+            return None
+        kind, scope_val = self.write_scope
+        if target is None:
+            if self._is_local_scratch(path_str):
+                return None
+            if kind == "local" and _is_under_dir(path_str, scope_val):
+                return None
+            return (
+                f"error: write/edit to local path {path_str!r} is outside worker scope {self._write_scope_label!r} "
+                "(only assigned scope targets and local scratch paths under $MESH_OUT_DIR or $TMPDIR are allowed)"
+            )
+        if kind == "host" and _normalize_scope_host(target) == scope_val:
+            return None
+        return f"error: write/edit to host {target!r} is outside worker scope {self._write_scope_label!r}"
+
+    def _is_worker_scratch_only(self, target: str | None, path_str: str) -> bool:
+        if self.write_scope is None or target is not None:
+            return False
+        if self.write_scope[0] == "local" and _is_under_dir(path_str, self.write_scope[1]):
+            return False
+        return self._is_local_scratch(path_str)
+
     def _record_read(self, host: str | None, path_str: str) -> None:
         path = path_str.strip()
         if not path:
             return
-        key = (self._normalize_host(host) or "", path)
+        norm_host = self._normalize_host(host)
+        key = self._telemetry_key(norm_host, path)
         with self._track_lock:
             self._read_paths.pop(key, None)
             self._read_paths[key] = None
@@ -422,7 +518,10 @@ class ToolExecutor:
         path = path_str.strip()
         if not path:
             return
-        key = (self._normalize_host(host) or "", path)
+        norm_host = self._normalize_host(host)
+        if self._is_worker_scratch_only(norm_host, path):
+            return
+        key = self._telemetry_key(norm_host, path)
         with self._track_lock:
             self._modified_paths.pop(key, None)
             self._modified_paths[key] = None
@@ -485,7 +584,8 @@ class ToolExecutor:
         return val or None
 
     def _path_lock(self, path_str: str, host: Any) -> asyncio.Lock:
-        norm_host = self._normalize_host(host) or ""
+        raw_host = self._normalize_host(host)
+        norm_host = _normalize_scope_host(raw_host) if raw_host else ""
         norm_path = os.path.realpath(path_str) if not norm_host else posixpath.normpath(path_str)
         key = (norm_host, norm_path)
         lock = self._file_locks.get(key)
@@ -594,11 +694,14 @@ class ToolExecutor:
             return "error: empty command", True
         to_s = max(1, int(timeout_s or 120))
         started = _monotonic()
+        env = {**os.environ, "MESH_OUT_DIR": str(self.out_dir)}
+        if self._isolate_tmpdir:
+            env["TMPDIR"] = str(self.out_dir)
         kwargs: dict[str, Any] = {
             "stdin": asyncio.subprocess.DEVNULL,
             "stdout": asyncio.subprocess.PIPE,
             "stderr": asyncio.subprocess.STDOUT,
-            "env": {**os.environ, "MESH_OUT_DIR": str(self.out_dir)},
+            "env": env,
         }
         if os.name == "posix":
             kwargs["start_new_session"] = True
@@ -833,6 +936,9 @@ class ToolExecutor:
         if not hunks:
             return "error: old_text must be non-empty", True
         target = self._normalize_host(host)
+        scope_err = self._check_write_scope(path_str, target)
+        if scope_err is not None:
+            return scope_err, True
 
         if target is None:
             p = Path(path_str)
@@ -922,9 +1028,12 @@ class ToolExecutor:
         if not path_str.strip():
             return "error: empty path", True
         target = self._normalize_host(host)
+        scope_err = self._check_write_scope(path_str, target)
+        if scope_err is not None:
+            return scope_err, True
         orig_raw: bytes | None = b""
-        if target is None:
-            p = Path(path_str)
+        if target is None and not self._is_worker_scratch_only(None, path_str):
+            p = Path(os.path.realpath(path_str))
             if p.is_file():
                 try:
                     orig_raw = p.read_bytes() if p.stat().st_size <= _SNAPSHOT_FILE_CAP else None
@@ -1084,7 +1193,7 @@ class ToolExecutor:
         name = (tool_name or "").strip().lower()
         if self.allowed_tools is not None and name not in self.allowed_tools:
             allowed = ", ".join(sorted(self.allowed_tools))
-            return f"error: tool {tool_name!r} is not allowed in this read-only subagent (available: {allowed})", True
+            return f"error: tool {tool_name!r} is not allowed in this subagent (available: {allowed})", True
         try:
             if name == "read":
                 return await asyncio.to_thread(

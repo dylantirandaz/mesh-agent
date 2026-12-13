@@ -15,7 +15,16 @@ import zlib
 from typing import Any, Callable, TextIO
 
 from .llm import HTTPStatusError, is_context_overflow_text
-from .tools import SUBAGENT_ALLOWED_TOOLS, SUBAGENT_TOOL_DEFS, ToolExecutor
+from .tools import (
+    SUBAGENT_ALLOWED_TOOLS,
+    SUBAGENT_TOOL_DEFS,
+    SUBAGENT_WORKER_ALLOWED_TOOLS,
+    SUBAGENT_WORKER_TOOL_DEFS,
+    ToolExecutor,
+    _SUBAGENT_MODES,
+    _parse_scope,
+    _scopes_collide,
+)
 
 MAX_CONTINUATIONS = 3  # consecutive output-limit continuations before the run fails
 KEEP_RECENT = 6  # minimum trailing history entries kept verbatim by compaction
@@ -28,6 +37,8 @@ _SPILLED_RE = re.compile(r"\.\.\. \[spilled \d+ bytes / \d+ lines to ([^\]]+)\] 
 SUBAGENT_MAX_CONCURRENCY = 6
 SUBAGENT_MAX_CALLS_PER_RUN = 8
 SUBAGENT_DEFAULT_MAX_TURNS = 20
+SUBAGENT_WORKER_DEFAULT_MAX_TURNS = 25
+SUBAGENT_DEFAULT_OUTPUT_CAP = 8192
 SUBAGENT_MAX_TURNS_CAP = 35
 SUBAGENT_TASK_CONTEXT_CHARS = 12_000
 SUBAGENT_SALVAGE_CHARS = 4000
@@ -134,7 +145,7 @@ def _resolve_subagent_output_cap(explicit: int | None, fallback: int) -> int:
                 return max(4096, val)
         except ValueError:
             pass
-    return max(4096, int(fallback))
+    return max(4096, min(int(fallback), SUBAGENT_DEFAULT_OUTPUT_CAP))
 
 
 def _is_degenerate_output(text: str | None, reasoning: str | None = None) -> bool:
@@ -284,18 +295,25 @@ class MeshAgent:
         compact_threshold_tok: int = 180_000,
         session_dir: Path | None = None,
         session_file: Path | None = None,
+        out_dir: Path | None = None,
         depth: int = 0,
         subagent_id: str | None = None,
         allowed_tools: set[str] | frozenset[str] | None = None,
         max_subagents: int = SUBAGENT_MAX_CALLS_PER_RUN,
         subagent_output_cap: int | None = None,
         blind_verify: bool | None = None,
+        file_locks: dict[tuple[str, str], asyncio.Lock] | None = None,
+        subagent_mode: str = "inspect",
+        subagent_scope: str | None = None,
+        isolate_tmpdir: bool = False,
     ) -> None:
         self.llm = llm
         self.emit = emit
         self.compact_threshold_tok = compact_threshold_tok
         self.depth = depth
         self.subagent_id = subagent_id
+        self.subagent_mode = subagent_mode
+        self.subagent_scope = subagent_scope
         self.max_subagents = max(0, int(max_subagents)) if depth == 0 else 0
         self._blind_verify = blind_verify
 
@@ -307,8 +325,15 @@ class MeshAgent:
             ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H-%M-%S-%fZ")
             self.session_file = self.session_dir / f"{ts}_{uuid.uuid4().hex[:8]}.jsonl"
 
-        self.out_dir = self.session_dir / "outputs"
-        self.tools = ToolExecutor(out_dir=self.out_dir, output_cap=output_cap, allowed_tools=allowed_tools)
+        self.out_dir = out_dir or (self.session_dir / "outputs")
+        self.tools = ToolExecutor(
+            out_dir=self.out_dir,
+            output_cap=output_cap,
+            allowed_tools=allowed_tools,
+            file_locks=file_locks,
+            write_scope=subagent_scope if subagent_mode == "worker" else None,
+            isolate_tmpdir=isolate_tmpdir,
+        )
         self.output_cap = self.tools.output_cap
         self.subagent_output_cap = _resolve_subagent_output_cap(subagent_output_cap, self.output_cap)
         self.turn = 0
@@ -316,6 +341,7 @@ class MeshAgent:
         self.compacted_len = 0  # history length right after the last compaction
         self._subagent_sem = asyncio.Semaphore(SUBAGENT_MAX_CONCURRENCY)
         self._subagent_seq = 0
+        self._active_write_scopes: dict[str, tuple[tuple[str, str], str]] = {}
         self._last_text: str | None = None
         self._last_error: str | None = None
         self._last_history: list[dict[str, Any]] = []
@@ -335,6 +361,20 @@ class MeshAgent:
 
     def system_prompt(self) -> str:
         if self.depth > 0:
+            if self.subagent_mode == "worker":
+                return (
+                    f"You are a scope-fenced worker subagent assigned exclusively to scope `{self.subagent_scope}`. "
+                    "You have `bash`, `read`, `edit`, and `write`. "
+                    "Only modify target files and services within your assigned scope; put temporary verification "
+                    "scripts under `$TMPDIR` or `$MESH_OUT_DIR`. "
+                    "Do not stop at the first issue or at top-level configuration files: trace enabled routes, "
+                    "extensions, and core request, account, file, and data handlers to their implementations. "
+                    "For every edit, verify both normal service health and a concrete negative or boundary input "
+                    "check proving the unwanted behavior is rejected. "
+                    "When finished, reply without a tool call with a terse structured summary of: modified files, "
+                    "inspected handlers, live verification results, and any unchecked areas.\n"
+                    f"Tool outputs over {self.output_cap} bytes are saved under {self.out_dir}; inspect them with `read`."
+                )
             return (
                 "You are a read-only investigator and auditor subagent. You only have `bash` and `read`. "
                 "Do not modify files, restart services, or alter system state; inspect only. "
@@ -349,9 +389,10 @@ class MeshAgent:
             )
         parent_budget = self._parent_subagent_budget()
         subagent_tool_line = (
-            "- `subagent`: launch a fresh-context, read-only investigator subagent (supports parallel calls) with "
-            "`bash` and `read` only to audit independent hosts, services, or subsystems in parallel, or for "
-            f"targeted follow-up verification (up to {parent_budget} calls per run).\n"
+            "- `subagent`: launch a fresh-context subagent (supports parallel calls; default `mode=\"inspect\"` "
+            "with `bash` and `read` only, or `mode=\"worker\"` with `bash`, `read`, `edit`, `write` fenced to a "
+            "non-overlapping `scope` host or directory) to audit or work on independent hosts, services, or "
+            f"subsystems in parallel, or for targeted follow-up verification (up to {parent_budget} calls per run).\n"
             if parent_budget > 0
             else ""
         )
@@ -359,7 +400,10 @@ class MeshAgent:
             f"- For multi-component tasks, prefer 1 parallel discovery wave of `subagent` workers across "
             "independent hosts, services, or subsystems (inspecting actual handlers, extensions, "
             "auth/data-exposure paths, and file-integrity anomalies) plus optional targeted follow-up within "
-            f"your {parent_budget}-subagent run budget. Keep all modifications in the main agent.\n"
+            f"your {parent_budget}-subagent run budget. When independent hosts or directories each need "
+            "end-to-end audit, edits, and live verification, you may assign non-overlapping `mode=\"worker\"` "
+            "subagents (one per `scope`) so each audits, edits, and verifies normal health plus negative/boundary "
+            "checks inside its scope; otherwise keep modifications in the main agent.\n"
             if parent_budget > 0
             else ""
         )
@@ -672,13 +716,42 @@ class MeshAgent:
         raw_prompt = args.get("prompt")
         if not isinstance(raw_prompt, str) or not raw_prompt.strip():
             return "error: subagent requires a non-empty prompt", True
+
+        raw_mode = args.get("mode")
+        if raw_mode is None or raw_mode == "":
+            mode = "inspect"
+        elif isinstance(raw_mode, str) and raw_mode.strip().lower() in _SUBAGENT_MODES:
+            mode = raw_mode.strip().lower()
+        else:
+            return f"error: invalid subagent mode {raw_mode!r} (expected 'inspect' or 'worker')", True
+
+        scope_str = ""
+        parsed_scope: tuple[str, str] | None = None
+        if mode == "worker":
+            raw_scope = args.get("scope")
+            if not isinstance(raw_scope, str) or not raw_scope.strip():
+                return "error: subagent mode='worker' requires a non-empty scope (SSH host or local directory path)", True
+            scope_str = raw_scope.strip()
+            parsed_scope = _parse_scope(scope_str)
+            if not parsed_scope[1]:
+                return f"error: invalid worker scope {scope_str!r}", True
+
+        default_mt = SUBAGENT_WORKER_DEFAULT_MAX_TURNS if mode == "worker" else SUBAGENT_DEFAULT_MAX_TURNS
         try:
-            mt = ToolExecutor._parse_int(args.get("max_turns"), SUBAGENT_DEFAULT_MAX_TURNS, "max_turns")
+            mt = ToolExecutor._parse_int(args.get("max_turns"), default_mt, "max_turns")
         except ValueError as exc:
             return f"error: {exc}", True
         if mt < 1:
             return f"error: max_turns must be a positive integer, got {mt}", True
         mt = min(SUBAGENT_MAX_TURNS_CAP, mt)
+
+        if parsed_scope is not None:
+            for active_scope, active_label in self._active_write_scopes.values():
+                if _scopes_collide(parsed_scope, active_scope):
+                    return (
+                        f"error: concurrent worker scope {scope_str!r} collides with active worker scope "
+                        f"{active_label!r}; run sequentially or assign non-overlapping scopes"
+                    ), True
 
         sub_prompt = raw_prompt
         if task_prompt.strip():
@@ -697,44 +770,69 @@ class MeshAgent:
         self._subagent_seq += 1
         sub_num = self._subagent_seq
         sub_id = f"s{sub_num}"
+        if parsed_scope is not None:
+            self._active_write_scopes[sub_id] = (parsed_scope, scope_str)
         footer = f"\n\n[subagent {sub_num}/{budget} used]"
-        async with self._subagent_sem:
-            if stop_event.is_set():
-                raise asyncio.CancelledError
-            sub_llm = self.llm.fork_subagent(SUBAGENT_TOOL_DEFS) if hasattr(self.llm, "fork_subagent") else self.llm
-            sub = MeshAgent(
-                llm=sub_llm,
-                emit=self.emit,
-                output_cap=self.subagent_output_cap,
-                compact_threshold_tok=self.compact_threshold_tok,
-                session_dir=self.session_dir,
-                session_file=self.session_file,
-                depth=self.depth + 1,
-                subagent_id=sub_id,
-                allowed_tools=SUBAGENT_ALLOWED_TOOLS,
-                max_subagents=0,
-            )
-            try:
-                ok = await sub.run(sub_prompt, stop_event, max_turns=mt)
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
+        try:
+            async with self._subagent_sem:
+                if stop_event.is_set():
+                    raise asyncio.CancelledError
+                tool_defs = SUBAGENT_WORKER_TOOL_DEFS if mode == "worker" else SUBAGENT_TOOL_DEFS
+                allowed = SUBAGENT_WORKER_ALLOWED_TOOLS if mode == "worker" else SUBAGENT_ALLOWED_TOOLS
+                sub_llm = self.llm.fork_subagent(tool_defs) if hasattr(self.llm, "fork_subagent") else self.llm
+                sub = MeshAgent(
+                    llm=sub_llm,
+                    emit=self.emit,
+                    output_cap=self.subagent_output_cap,
+                    compact_threshold_tok=self.compact_threshold_tok,
+                    session_dir=self.session_dir,
+                    session_file=self.session_file,
+                    out_dir=self.out_dir / f"sub_{sub_num}",
+                    depth=self.depth + 1,
+                    subagent_id=sub_id,
+                    allowed_tools=allowed,
+                    max_subagents=0,
+                    file_locks=self.tools._file_locks,
+                    subagent_mode=mode,
+                    subagent_scope=scope_str or None,
+                    isolate_tmpdir=True,
+                )
+                try:
+                    ok = await sub.run(sub_prompt, stop_event, max_turns=mt)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    salvage = self._salvage_subagent_trail(sub)
+                    extra = f"\n\n{salvage}" if salvage else ""
+                    body = self.tools.spill_if_needed(f"error: subagent {sub_id} failed: {exc}{extra}", f"sub_{sub_id}_result")
+                    mod_note = self._format_worker_modified(mode, sub)
+                    return f"{body}{mod_note}{footer}", True
+                finally:
+                    self.tools.merge_tracking_from(sub.tools)
+                if stop_event.is_set():
+                    raise asyncio.CancelledError
+                mod_note = self._format_worker_modified(mode, sub)
+                if ok:
+                    body = self.tools.spill_if_needed(sub._last_text or "(subagent completed with no text)", f"sub_{sub_id}_result")
+                    return f"{body}{mod_note}{footer}", False
+                reason = sub._last_error or "stopped without a final reply"
                 salvage = self._salvage_subagent_trail(sub)
                 extra = f"\n\n{salvage}" if salvage else ""
-                body = self.tools.spill_if_needed(f"error: subagent {sub_id} failed: {exc}{extra}", f"sub_{sub_id}_result")
-                return f"{body}{footer}", True
-            finally:
-                self.tools.merge_tracking_from(sub.tools)
-            if stop_event.is_set():
-                raise asyncio.CancelledError
-            if ok:
-                body = self.tools.spill_if_needed(sub._last_text or "(subagent completed with no text)", f"sub_{sub_id}_result")
-                return f"{body}{footer}", False
-            reason = sub._last_error or "stopped without a final reply"
-            salvage = self._salvage_subagent_trail(sub)
-            extra = f"\n\n{salvage}" if salvage else ""
-            body = self.tools.spill_if_needed(f"[subagent {sub_id} failed: {reason}]{extra}", f"sub_{sub_id}_result")
-            return f"{body}{footer}", True
+                body = self.tools.spill_if_needed(f"[subagent {sub_id} failed: {reason}]{extra}", f"sub_{sub_id}_result")
+                return f"{body}{mod_note}{footer}", True
+        finally:
+            self._active_write_scopes.pop(sub_id, None)
+
+    @staticmethod
+    def _format_worker_modified(mode: str, sub: MeshAgent) -> str:
+        if mode != "worker":
+            return ""
+        with sub.tools._track_lock:
+            mods = list(sub.tools._modified_paths)
+        if not mods:
+            return ""
+        labels = sorted(ToolExecutor._format_target(h, p) for h, p in mods)
+        return f"\n[worker modified: {', '.join(labels)}]"
 
     async def _complete_no_tools(self, history: list[dict[str, Any]]) -> dict[str, Any]:
         params = inspect.signature(self.llm.complete).parameters
@@ -808,10 +906,13 @@ class MeshAgent:
                 compact_threshold_tok=self.compact_threshold_tok,
                 session_dir=self.session_dir,
                 session_file=self.session_file,
+                out_dir=self.out_dir / shard_id,
                 depth=self.depth + 1,
                 subagent_id=shard_id,
                 allowed_tools=SUBAGENT_ALLOWED_TOOLS,
                 max_subagents=0,
+                file_locks=self.tools._file_locks,
+                isolate_tmpdir=True,
             )
             try:
                 ok = await sub.run(shard_prompt, stop_event, max_turns=BLIND_FALSIFY_MAX_TURNS)
@@ -913,6 +1014,7 @@ class MeshAgent:
         try:
             return await self._run(prompt, stop_event, max_turns)
         finally:
+            self._active_write_scopes.clear()
             await self.tools.close()
 
     async def _run(self, prompt: str, stop_event: asyncio.Event, max_turns: int | None) -> bool:
@@ -1169,8 +1271,11 @@ class MeshAgent:
             if self.depth > 0 and max_turns is not None and results:
                 rem = max_turns - turns
                 if rem in (1, 2):
-                    unit = "turn" if rem == 1 else "turns"
-                    tail_notes.append(f"[{rem} {unit} remaining]")
+                    if self.subagent_mode == "worker" and rem == 2:
+                        tail_notes.append("[2 turns remaining — avoid new edits; verify live health and wrap up]")
+                    else:
+                        unit = "turn" if rem == 1 else "turns"
+                        tail_notes.append(f"[{rem} {unit} remaining]")
             if tail_notes and results:
                 last = results[-1]
                 results = [*results[:-1], {**last, "content": f"{last['content']}\n" + "\n".join(tail_notes)}]

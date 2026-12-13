@@ -1817,8 +1817,8 @@ async def test_subagent_read_only_tool_restriction_spill_tag_and_usage_accountin
     assert not (tmp_path / "nope.txt").exists()
     assert llm.forked_tools == [["bash", "read"]]
 
-    # Spill file used subagent-prefixed tag (no collision with parent t1_0.log).
-    assert (agent.out_dir / "sub_s1_t1_0.log").is_file()
+    # Spill file used isolated per-subagent directory with subagent-prefixed tag (no collision with parent t1_0.log).
+    assert (agent.out_dir / "sub_1" / "sub_s1_t1_0.log").is_file()
 
     # Stdout received usage-only message events from subagent (zero subagent tool_call/tool_result/error on stdout).
     assert [e["type"] for e in events] == ["message", "tool_call", "message", "message", "tool_result", "message"]
@@ -2012,7 +2012,7 @@ def test_system_prompt_exp3_parent_and_readonly_subagent(tmp_path, monkeypatch):
     assert "Before finishing, verify each material assumption" in parent_p
     assert "1 parallel discovery wave of `subagent` workers" in parent_p
     assert "8-subagent run budget" in parent_p
-    assert "Keep all modifications in the main agent" in parent_p
+    assert "otherwise keep modifications in the main agent" in parent_p
 
     no_sub_p = MeshAgent(llm=FakeLLM([]), emit=lambda _: None, session_dir=tmp_path / "s0", max_subagents=0).system_prompt()
     assert "`subagent`" not in no_sub_p
@@ -2039,8 +2039,8 @@ def test_parent_cancel_propagates_to_forked_subagent_llms():
 # ----- v0.9.0-rc1 tests ---------------------------------------------------------------------
 
 
-def test_version_is_092_blind():
-    assert __version__ == "0.9.2-blind"
+def test_version_is_092_rc1():
+    assert __version__ == "0.9.2-rc1"
 
 
 async def test_no_pre_exit_skeptic_on_long_run(tmp_path, monkeypatch):

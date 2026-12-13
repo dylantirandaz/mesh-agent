@@ -72,18 +72,16 @@ def test_rc3_preserves_rc1_subagent_schema_and_prompts_verbatim_and_drops_pruned
     assert not hasattr(agent_mod, "SUBAGENT_RESUME_BONUS")
 
     sub_tool = next(t for t in MESH_TOOL_DEFS if t["name"] == "subagent")
-    assert sub_tool["description"] == (
-        "Launch a fresh-context, read-only investigator subagent with access only to bash and read "
-        "(parallel calls are supported). Use it to inspect separate services, hosts, or codebases "
-        "in parallel, or to independently audit your work before finishing."
-    )
-    assert set(sub_tool["parameters"]["properties"].keys()) == {"prompt", "max_turns"}
+    assert "Default mode='inspect' is read-only with bash and read only" in sub_tool["description"]
+    assert "or to independently audit your work before finishing." in sub_tool["description"]
+    assert "Optional mode='worker' grants bash, read, edit, and write" in sub_tool["description"]
+    assert set(sub_tool["parameters"]["properties"].keys()) == {"prompt", "max_turns", "mode", "scope"}
     assert "resume" not in sub_tool["parameters"]["properties"]
 
     parent_p = MeshAgent(llm=object(), emit=lambda _: None, session_dir=tmp_path / "p").system_prompt()
     assert "or for targeted follow-up verification (up to 8 calls per run)." in parent_p
     assert "prefer 1 parallel discovery wave of `subagent` workers across independent hosts, services, or subsystems" in parent_p
-    assert "Keep all modifications in the main agent." in parent_p
+    assert "otherwise keep modifications in the main agent." in parent_p
     assert "Spawn selectively" not in parent_p
     assert "`resume`" not in parent_p
     # Neutral -A/-D anti-idle + verify wording + terminal list kept from aci/rc2.
@@ -173,11 +171,11 @@ async def test_rc3_subagent_countdown_hints_and_graceful_wrapup_ignores_tool_cal
 async def test_rc3_subagent_output_cap_env_and_cli_config(tmp_path, monkeypatch):
     monkeypatch.delenv("MESH_SUBAGENT_OUTPUT_CAP", raising=False)
     a_def = MeshAgent(llm=object(), emit=lambda _: None, session_dir=tmp_path / "s0")
-    assert a_def.subagent_output_cap == 16384
+    assert a_def.subagent_output_cap == 8192
 
-    monkeypatch.setenv("MESH_SUBAGENT_OUTPUT_CAP", "8192")
+    monkeypatch.setenv("MESH_SUBAGENT_OUTPUT_CAP", "16384")
     a_env = MeshAgent(llm=object(), emit=lambda _: None, session_dir=tmp_path / "s1")
-    assert a_env.subagent_output_cap == 8192
+    assert a_env.subagent_output_cap == 16384
 
     cfg_path = tmp_path / "cfg.json"
     cfg_path.write_text(
