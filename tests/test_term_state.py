@@ -52,7 +52,7 @@ def _reply(text=None, tool_calls=None, *, cost=0.001, **extra):
 
 
 def test_terminal_v2_schema_worker_access_and_critic_daybreak_check(tmp_path):
-    assert __version__ == "0.9.3-rc1"
+    assert __version__ == "0.9.3-rc2"
     spec = next(t for t in MESH_TOOL_DEFS if t["name"] == "terminal")
     props = spec["parameters"]["properties"]
     assert {"action", "session", "command", "input", "encoding", "wait_for", "raw", "timeout_s"} <= set(props)
