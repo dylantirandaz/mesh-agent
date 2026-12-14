@@ -435,8 +435,8 @@ def default_compact_threshold(provider: str, model: str = "") -> int:
     return 50_000 if (provider or "").strip().lower() == "tinker" else 300_000
 
 
-def _estimate_history_tokens(history: list[dict[str, Any]]) -> int:
-    """Estimate history tokens (~4 chars/token) when provider usage is unavailable on overflow."""
+def _estimate_history_tokens(history: list[dict[str, Any]], *, allow_zero: bool = False) -> int:
+    """Estimate history tokens (~4 chars/token) for overflow sizing."""
     chars = 0
     for m in history:
         text = m.get("text")
@@ -445,6 +445,14 @@ def _estimate_history_tokens(history: list[dict[str, Any]]) -> int:
         reasoning = m.get("reasoning")
         if isinstance(reasoning, str):
             chars += len(reasoning)
+        for d in m.get("reasoning_details") or ():
+            if isinstance(d, dict):
+                rtext = d.get("text")
+                if isinstance(rtext, str):
+                    chars += len(rtext)
+                rsummary = d.get("summary")
+                if isinstance(rsummary, str):
+                    chars += len(rsummary)
         for tc in m.get("tool_calls") or ():
             chars += len(str(tc.get("name") or ""))
             args = tc.get("arguments")
@@ -454,7 +462,7 @@ def _estimate_history_tokens(history: list[dict[str, Any]]) -> int:
             content = res.get("content")
             if isinstance(content, str):
                 chars += len(content)
-    return max(1, chars // 4)
+    return chars // 4 if allow_zero else max(1, chars // 4)
 
 
 def _has_real_usage(resp: dict[str, Any]) -> bool:
@@ -598,6 +606,8 @@ class MeshAgent:
         self.subagent_output_cap = _resolve_subagent_output_cap(subagent_output_cap, self.output_cap)
         self.turn = 0
         self.last_ctx_tok = 0
+        self._last_out_tok = 0
+        self._last_ctx_msg_count = 0
         self.compacted_len = 0  # history length right after the last compaction
         self._subagent_sem = asyncio.Semaphore(SUBAGENT_MAX_CONCURRENCY)
         self._subagent_state_lock = asyncio.Lock()
@@ -1089,11 +1099,17 @@ class MeshAgent:
             return history
 
         if force:
-            observed_ctx = self.last_ctx_tok if self.last_ctx_tok > 0 else _estimate_history_tokens(history)
-            self.compact_threshold_tok = min(
-                self.compact_threshold_tok,
-                max(50_000, int(0.80 * observed_ctx)),
-            )
+            if self.last_ctx_tok > 0:
+                delta_tok = (
+                    _estimate_history_tokens(history[self._last_ctx_msg_count:], allow_zero=True)
+                    if 0 < self._last_ctx_msg_count < len(history)
+                    else 0
+                )
+                observed_ctx = self.last_ctx_tok + self._last_out_tok + delta_tok
+            else:
+                observed_ctx = _estimate_history_tokens(history)
+            target = max(50_000, min(int(0.80 * observed_ctx), int(0.85 * self.compact_threshold_tok)))
+            self.compact_threshold_tok = min(self.compact_threshold_tok, target)
 
         view, trimmed = self._trim_tool_outputs(history) if force else (history, [])
         if force:
@@ -1113,6 +1129,8 @@ class MeshAgent:
                 trimmed += more
                 new, method = [*view[:2], self._state_message(self._digest(view[2:cut])), *suffix], "fallback"
         self.compacted_len = len(new)
+        self._last_out_tok = 0
+        self._last_ctx_msg_count = 0
         self.tools.clear_in_context_reads()
         new = strip_openai_items(new)
         record: dict[str, Any] = {
@@ -1527,6 +1545,8 @@ class MeshAgent:
 
         u = resp.get("usage") or {}
         self.last_ctx_tok = int(u.get("input") or 0) + int(u.get("cacheRead") or 0) + int(u.get("cacheWrite") or 0)
+        self._last_out_tok = int(u.get("output") or 0)
+        self._last_ctx_msg_count = len(wrap_history) + 1
         self._emit_message(resp, purpose="wrapup")
         if stop_event.is_set():
             return False
@@ -1545,6 +1565,8 @@ class MeshAgent:
                 return False
             u = resp.get("usage") or {}
             self.last_ctx_tok = int(u.get("input") or 0) + int(u.get("cacheRead") or 0) + int(u.get("cacheWrite") or 0)
+            self._last_out_tok = int(u.get("output") or 0)
+            self._last_ctx_msg_count = len(wrap_history) + 1
             self._emit_message(resp, purpose="wrapup_retry")
             if stop_event.is_set():
                 return False
@@ -2041,6 +2063,9 @@ class MeshAgent:
             self._asst_prefix_streak = ("", 0)
             self._tool_calls_count = 0
             self._loop_turns = 0
+            self.last_ctx_tok = 0
+            self._last_out_tok = 0
+            self._last_ctx_msg_count = 0
             self._turn_budget = max_turns or 0
             self._hit_turn_cap = False
             self._last_text = None
@@ -2176,6 +2201,16 @@ class MeshAgent:
                     return False
 
             if resp.get("api_error") and is_context_overflow_text(str(resp["api_error"])):
+                err_u = resp.get("usage") or {}
+                err_ctx = (
+                    int(err_u.get("input") or 0)
+                    + int(err_u.get("cacheRead") or 0)
+                    + int(err_u.get("cacheWrite") or 0)
+                )
+                if err_ctx > 0:
+                    self.last_ctx_tok = err_ctx
+                    self._last_out_tok = 0
+                    self._last_ctx_msg_count = len(history)
                 if _has_real_usage(resp):
                     self._emit_message(resp)
                 else:
@@ -2203,6 +2238,8 @@ class MeshAgent:
 
             u = resp.get("usage") or {}
             self.last_ctx_tok = int(u.get("input") or 0) + int(u.get("cacheRead") or 0) + int(u.get("cacheWrite") or 0)
+            self._last_out_tok = int(u.get("output") or 0)
+            self._last_ctx_msg_count = len(history) + 1
             self._emit_message(resp)
 
             if resp.get("api_error"):

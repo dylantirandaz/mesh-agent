@@ -43,7 +43,7 @@ def _reply(
 
 
 def test_v098_version_and_defaults(tmp_path):
-    assert __version__ == "0.9.8-rc1"
+    assert __version__ == "0.9.8-rc2"
     assert default_compact_threshold("tinker", "any/model") == 50_000
     assert default_compact_threshold("TINKER", "") == 50_000
     for provider in ("openrouter", "openai", "anthropic", "google", ""):
@@ -136,6 +136,11 @@ def test_estimate_history_tokens_ignores_provider_replay_blobs():
             "role": "assistant",
             "text": "A" * 4000,
             "reasoning": "R" * 4000,
+            "reasoning_details": [
+                {"type": "reasoning.text", "text": "D" * 4000},
+                {"type": "reasoning.summary", "summary": "M" * 4000},
+                {"type": "reasoning.encrypted", "data": "X" * 400_000},
+            ],
             "tool_calls": [{"id": "c1", "name": "read", "arguments": {"path": "x" * 4000}}],
             "openai_items": [{"type": "reasoning", "encrypted_content": "E" * 400_000}],
             "anthropic_blocks": [{"type": "thinking", "thinking": "T" * 400_000}],
@@ -147,9 +152,11 @@ def test_estimate_history_tokens_ignores_provider_replay_blobs():
         },
     ]
     est = _estimate_history_tokens(base_history)
-    # Canonical text is ~24,000 chars (~6,000 tok), nowhere near the 1.2M replay blobs.
-    assert 5_500 <= est <= 6_500
+    # Canonical text + reasoning_details text/summary is ~32,000 chars (~8,000 tok),
+    # excluding encrypted reasoning data and the 1.2M provider replay blobs.
+    assert 7_500 <= est <= 8_500
     assert _estimate_history_tokens([]) == 1
+    assert _estimate_history_tokens([], allow_zero=True) == 0
 
 
 async def test_reactive_overflow_clamps_threshold_and_triggers_proactive_compaction(tmp_path, monkeypatch):
@@ -191,16 +198,17 @@ async def test_reactive_overflow_clamps_threshold_and_triggers_proactive_compact
     agent = MeshAgent(llm=Adaptive200KLLM(), emit=lambda _: None, session_dir=tmp_path / "s")
     assert agent.compact_threshold_tok == 300_000
     assert await agent.run("inspect sample", asyncio.Event()) is True
-    assert agent.compact_threshold_tok == 156_000
+    # Turn 4 had last_ctx_tok=195_000 + output=20 + tiny deduped read delta -> ~156K.
+    assert 156_000 <= agent.compact_threshold_tok <= 156_500
     assert summary_calls == 2
 
     records = [json.loads(ln) for ln in agent.session_file.read_text(encoding="utf-8").splitlines()]
     compactions = [r for r in records if r["type"] == "compaction"]
     assert len(compactions) == 2
     assert compactions[0]["forced"] is True
-    assert compactions[0]["compact_threshold_tok"] == 156_000
+    assert compactions[0]["compact_threshold_tok"] == agent.compact_threshold_tok
     assert compactions[1]["forced"] is False
-    assert compactions[1]["compact_threshold_tok"] == 156_000
+    assert compactions[1]["compact_threshold_tok"] == agent.compact_threshold_tok
 
 
 async def test_reactive_overflow_clamps_from_estimated_tokens_when_last_ctx_tok_zero(tmp_path):
@@ -257,7 +265,75 @@ async def test_http200_wrapped_overflow_clamps_threshold(tmp_path, monkeypatch):
 
     agent = MeshAgent(llm=WrappedOverflowLLM(), emit=lambda _: None, session_dir=tmp_path / "s")
     assert await agent.run("read big", asyncio.Event()) is True
-    assert agent.compact_threshold_tok == 100_000
+    # Turn 1 had last_ctx_tok=125_000 + output=20 + ~1K read output delta -> ~100.8K.
+    assert 100_000 <= agent.compact_threshold_tok <= 102_000
+
+
+async def test_http200_wrapped_overflow_uses_reported_usage_when_present(tmp_path, monkeypatch):
+    monkeypatch.setenv("MESH_BLIND_FALSIFY", "0")
+    big = tmp_path / "big2.txt"
+    big.write_text("C" * 4000, encoding="utf-8")
+    calls = 0
+
+    class ReportedUsageOverflowLLM:
+        async def complete_summary(self, history, **_kwargs):
+            return _reply("## Objective, scope, and constraints\nsum")
+
+        async def complete(self, history, *, tool_choice=None, effort=None):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                return _reply(None, [{"id": "c1", "name": "read", "arguments": {"path": str(big)}}], input_tok=20_000)
+            if calls == 2:
+                return _reply(None, api_error="maximum context length exceeded", input_tok=198_000, output_tok=0)
+            return _reply("recovered", input_tok=20_000)
+
+    agent = MeshAgent(llm=ReportedUsageOverflowLLM(), emit=lambda _: None, session_dir=tmp_path / "s")
+    assert await agent.run("read big2", asyncio.Event()) is True
+    assert agent.compact_threshold_tok == int(0.80 * 198_000)
+
+
+async def test_large_turn_jump_and_spike_convergence_on_overflow(tmp_path, monkeypatch):
+    """P1-1 regression: jumping from 25K to ~205K in one turn must NOT over-clamp to 50K."""
+    monkeypatch.setenv("MESH_BLIND_FALSIFY", "0")
+    files = []
+    for i in range(40):
+        p = tmp_path / f"chunk_{i}.txt"
+        p.write_text(("X" * 99 + "\n") * 150, encoding="utf-8")  # ~15KB each -> 40 * ~15KB = ~600KB (~150K tok)
+        files.append(p)
+
+    calls = 0
+
+    class JumpLLM:
+        async def complete_summary(self, history, **_kwargs):
+            return _reply("## Objective, scope, and constraints\nsummary")
+
+        async def complete(self, history, *, tool_choice=None, effort=None):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                tcs = [{"id": f"r{i}", "name": "read", "arguments": {"path": str(p)}} for i, p in enumerate(files)]
+                return _reply(None, tcs, input_tok=25_000, output_tok=30_000)
+            if calls == 2:
+                raise HTTPStatusError(400, "context length exceeded")
+            return _reply("recovered", input_tok=20_000)
+
+    agent = MeshAgent(llm=JumpLLM(), emit=lambda _: None, session_dir=tmp_path / "s")
+    assert await agent.run("parallel read burst", asyncio.Event()) is True
+    # Observed context is ~25K + 30K + ~150K = ~205K -> 80% is ~164K (NOT 50K!).
+    assert 155_000 <= agent.compact_threshold_tok <= 175_000
+
+    # Single-turn spike > 375K still steps down at least 15% via min(0.80 * observed, 0.85 * current).
+    spike_agent = MeshAgent(llm=JumpLLM(), emit=lambda _: None, session_dir=tmp_path / "s2")
+    spike_agent.last_ctx_tok = 400_000
+    history = [
+        {"role": "system", "text": "sys"},
+        {"role": "user", "text": "task"},
+        {"role": "assistant", "text": "", "tool_calls": [{"id": "c1", "name": "read", "arguments": {"path": "/a"}}]},
+        {"role": "tool_results", "results": [{"id": "c1", "name": "read", "content": "Z" * 5000, "is_error": False}]},
+    ]
+    await spike_agent.manage_context(history, force=True)
+    assert spike_agent.compact_threshold_tok == int(0.85 * 300_000)
 
 
 async def test_subagent_and_parent_sync_clamped_compact_threshold(tmp_path, monkeypatch):
@@ -327,10 +403,10 @@ async def test_subagent_and_parent_sync_clamped_compact_threshold(tmp_path, monk
     agent = MeshAgent(llm=llm, emit=lambda _: None, session_dir=tmp_path / "s")
     llm.agent = agent
     assert await agent.run("coordinate", asyncio.Event()) is True
-    # s1 overflowed at 150_000 -> clamped to 120_000 -> propagated back to parent -> inherited by s2!
-    assert observed["after_s1_parent"] == 120_000
-    assert observed["after_s1_sub"] == 120_000
-    assert observed["after_s2_sub"] == 120_000
+    # s1 overflowed at 150_000 + output=20 + ~1K read output -> clamped to ~120.8K -> propagated to parent & s2!
+    assert 120_000 <= observed["after_s1_parent"] <= 122_000
+    assert observed["after_s1_sub"] == observed["after_s1_parent"]
+    assert observed["after_s2_sub"] == observed["after_s1_parent"]
     # Resuming s2 after parent clamped to 90_000 synced s2 down to 90_000!
     assert observed["after_resume_s2_sub"] == 90_000
     assert agent.compact_threshold_tok == 90_000
