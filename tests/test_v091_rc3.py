@@ -147,7 +147,8 @@ async def test_rc3_subagent_countdown_hints_and_graceful_wrapup_ignores_tool_cal
     assert sub_tool_choices == [None, None, None, "none"]
     assert "[2 turns remaining]" in sub_histories[1][-1]["results"][-1]["content"]
     assert "[1 turn remaining]" in sub_histories[2][-1]["results"][-1]["content"]
-    assert sub_histories[3][-1] == {"role": "user", "text": SUBAGENT_WRAPUP_PROMPT}
+    assert sub_histories[3][-1]["role"] == "tool_results"
+    assert SUBAGENT_WRAPUP_PROMPT in sub_histories[3][-1]["results"][-1]["content"]
 
     # Zero stdout errors and every stdout message has numeric cost.total.
     assert not any(e["type"] == "error" for e in events)
@@ -159,7 +160,7 @@ async def test_rc3_subagent_countdown_hints_and_graceful_wrapup_ignores_tool_cal
 async def test_rc3_subagent_output_cap_env_and_cli_config(tmp_path, monkeypatch):
     monkeypatch.delenv("MESH_SUBAGENT_OUTPUT_CAP", raising=False)
     a_def = MeshAgent(llm=object(), emit=lambda _: None, session_dir=tmp_path / "s0")
-    assert a_def.subagent_output_cap == 8192
+    assert a_def.subagent_output_cap == 6144
 
     monkeypatch.setenv("MESH_SUBAGENT_OUTPUT_CAP", "16384")
     a_env = MeshAgent(llm=object(), emit=lambda _: None, session_dir=tmp_path / "s1")

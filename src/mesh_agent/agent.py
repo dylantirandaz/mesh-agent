@@ -5,11 +5,14 @@ from datetime import datetime, timezone
 import hashlib
 import inspect
 import json
+import math
 import os
 from pathlib import Path
 import re
+import shutil
 import sys
 import tempfile
+from time import monotonic as _monotonic
 import uuid
 import zlib
 from typing import Any, Callable, TextIO
@@ -23,6 +26,7 @@ from .tools import (
     SUBAGENT_WORKER_TOOL_DEFS,
     ToolExecutor,
     _SUBAGENT_MODES,
+    _kill_group,
     _parse_scope,
     _scopes_collide,
 )
@@ -31,28 +35,42 @@ MAX_CONTINUATIONS = 3  # consecutive output-limit continuations before the run f
 KEEP_RECENT = 6  # minimum trailing history entries kept verbatim by compaction
 MIN_NEW_ENTRIES = 8  # entries that must accrue after a compaction before another proactive one
 TRIM_OVER = 1200  # tool results longer than this are trimmed by the deterministic fallback
-MASK_MIN_SAVED_CHARS = 24_000  # minimum stale tool-output reduction before batch masking runs
 DIGEST_STATE_CHARS = 8000
 DIGEST_ACTION_CHARS = 6000
 _SPILLED_RE = re.compile(r"\.\.\. \[spilled \d+ bytes / \d+ lines to ([^\]]+)\] \.\.\.")
 SUBAGENT_MAX_CONCURRENCY = 6
 SUBAGENT_MAX_CALLS_PER_RUN = 8
 SUBAGENT_DEFAULT_MAX_RESUMES = 4
+SUBAGENT_MAX_RESUMES_PER_WORKER = 1
 SUBAGENT_RESUME_TURNS = 20
-SUBAGENT_DEFAULT_MAX_TURNS = 20
+SUBAGENT_DEFAULT_MAX_TURNS = 15
 SUBAGENT_WORKER_DEFAULT_MAX_TURNS = 25
-SUBAGENT_DEFAULT_OUTPUT_CAP = 8192
+SUBAGENT_DEFAULT_OUTPUT_CAP = 6144
+SUBAGENT_RETURN_CAP = 4096
 SUBAGENT_MAX_TURNS_CAP = 35
 SUBAGENT_TASK_CONTEXT_CHARS = 12_000
 SUBAGENT_SALVAGE_CHARS = 4000
 COMPACT_NOTES_TAIL_CHARS = 1200
-SUBAGENT_NOTES_TAIL_CHARS = 800
+SUBAGENT_NOTES_TAIL_CHARS = 2000
 RUNTIME_STATE_MAX_ITEMS = 20
+ORACLE_REPLAY_TIMEOUT_S = 30.0
+ORACLE_MAX_BOUNCES = 2
+RAW_MARKUP_MAX_RECOVERIES = 2
+STAGNATION_EDIT_WINDOW = 10
+STAGNATION_EDIT_THRESHOLD = 4
+STAGNATION_FAIL_STREAK = 4
+SUBAGENT_EARLY_YIELD_FAIL_STREAK = 5
+STAGNATION_NOVELTY_TURNS = 25
+STAGNATION_NOVELTY_SECONDS = 900.0
+STAGNATION_COOLDOWN_TURNS = 10
+_RAW_TOOL_MARKUP_RE = re.compile(r"<\s*(?:[｜|]DSML[｜|]|function_calls\b|invoke\s+name\s*=)", re.IGNORECASE)
+_BASH_FAIL_RE = re.compile(r"\[(?:exit code [1-9]\d*|command timed out after \d+s)\]")
+_NON_SCRIPT_EXTS = frozenset({".txt", ".md", ".json", ".log", ".yml", ".yaml", ".csv", ".out", ".xml", ".html", ".ini", ".cfg", ".conf"})
 BLIND_FALSIFY_MAX_SLOTS = 2
 BLIND_FALSIFY_MAX_TURNS = 14
 BLIND_FALSIFY_CYCLE2_MAX_TURNS = 10
 BLIND_FALSIFY_DEFAULT_MAX_CYCLES = 2
-BLIND_FALSIFY_OUTPUT_CAP = 8192
+BLIND_FALSIFY_OUTPUT_CAP = SUBAGENT_DEFAULT_OUTPUT_CAP
 BLIND_FALSIFY_DIFF_CHARS = 12_000
 BLIND_FALSIFY_READ_CAP = 40
 BLIND_FALSIFY_FINDING_CHARS = 4000
@@ -212,6 +230,41 @@ def _resolve_max_resumes(explicit: int | None = None) -> int:
     return SUBAGENT_DEFAULT_MAX_RESUMES
 
 
+def _resolve_max_resumes_per_worker(explicit: int | None = None) -> int:
+    if explicit is not None:
+        if isinstance(explicit, bool):
+            raise ValueError(f"max_resumes_per_worker must be a non-negative integer, got {explicit!r}")
+        return max(0, int(explicit))
+    raw = (os.environ.get("MESH_MAX_RESUMES_PER_WORKER") or "").strip()
+    if raw:
+        try:
+            val = int(raw)
+            if val >= 0:
+                return val
+        except ValueError:
+            pass
+    return SUBAGENT_MAX_RESUMES_PER_WORKER
+
+
+def _resolve_time_budget_s(explicit: float | None = None) -> float | None:
+    if explicit is not None:
+        if isinstance(explicit, bool):
+            raise ValueError(f"time_budget_s must be a positive number, got {explicit!r}")
+        val = float(explicit)
+        if not math.isfinite(val) or val <= 0:
+            raise ValueError(f"time_budget_s must be a positive finite number, got {explicit!r}")
+        return val
+    raw = (os.environ.get("MESH_TIME_BUDGET_S") or "").strip()
+    if raw:
+        try:
+            val = float(raw)
+            if math.isfinite(val) and val > 0:
+                return val
+        except ValueError:
+            pass
+    return None
+
+
 _BLIND_LABEL_RE = re.compile(r"^(?:final\s+)?(?:verdict|status|result)\s*:\s*", re.IGNORECASE)
 _BLIND_NEG_END_RE = re.compile(
     r"\b(?:not|cannot|can't|couldn't|won't|don't|unable|never|neither|nor|refuse|refusing)\b(?:\s+\w+){0,3}\s*[:,-]*$",
@@ -222,7 +275,7 @@ _BLIND_NEG_START_RE = re.compile(
     re.IGNORECASE,
 )
 _BLIND_CONFLICT_RE = re.compile(
-    r"\b(?:however|regression|failing\s+output|reproduced\b[^.\n]{0,40}\b(?:gap|bug|bypass|fail\w*)|"
+    r"\b(?:however|(?<!\bno\s)regression|failing\s+output|reproduced\b[^.\n]{0,40}\b(?:gap|bug|bypass|fail\w*)|"
     r"fail(?:ed|ing)\s+(?:check|test|proof|bypass))\b",
     re.IGNORECASE,
 )
@@ -463,6 +516,8 @@ class MeshAgent:
         allowed_tools: set[str] | frozenset[str] | None = None,
         max_subagents: int = SUBAGENT_MAX_CALLS_PER_RUN,
         max_resumes: int | None = None,
+        max_resumes_per_worker: int | None = None,
+        time_budget_s: float | None = None,
         subagent_output_cap: int | None = None,
         blind_verify: bool | None = None,
         blind_max_cycles: int | None = None,
@@ -480,6 +535,12 @@ class MeshAgent:
         self.subagent_scope = subagent_scope
         self.max_subagents = max(0, int(max_subagents)) if depth == 0 else 0
         self.max_resumes = _resolve_max_resumes(max_resumes) if (depth == 0 and self.max_subagents > 0) else 0
+        self.max_resumes_per_worker = (
+            _resolve_max_resumes_per_worker(max_resumes_per_worker)
+            if (depth == 0 and self.max_resumes > 0)
+            else 0
+        )
+        self._time_budget_s = _resolve_time_budget_s(time_budget_s) if depth == 0 else None
         self._blind_verify = blind_verify
         self._blind_max_cycles = blind_max_cycles
 
@@ -509,6 +570,7 @@ class MeshAgent:
         self._subagent_state_lock = asyncio.Lock()
         self._subagent_seq = 0
         self._resume_seq = 0
+        self._worker_resume_counts: dict[str, int] = {}
         self._resumable_subagents: dict[str, MeshAgent] = {}
         self._active_subagents: set[str] = set()
         self._active_write_scopes: dict[str, tuple[tuple[str, str], str]] = {}
@@ -523,6 +585,23 @@ class MeshAgent:
         self._blind_checked = False
         self._blind_cycles_done = 0
         self._blind_c1_had_findings = False
+        self._run_started_mono = _monotonic()
+        self._time_milestones_sent: set[int] = set()
+        self._recent_edit_targets: list[tuple[int, tuple[str, str]]] = []
+        self._consec_fail_turns = 0
+        self._last_novelty_turn = 0
+        self._last_novelty_mono = self._run_started_mono
+        self._novelty_snapshot: tuple[int, int, int, float] = (0, 0, 0, 0.0)
+        self._notes_last_mod_turn: int | None = None
+        self._notes_last_mtime = 0.0
+        self._last_stagnation_turn = -100
+        self._oracle_passed_state: tuple[int, int] | None = None
+        self._oracle_bounces = 0
+        self._exec_epoch = 0
+        self._last_edit_turn = 0
+        self._last_exec_turn = 0
+        self._unverified_edit_bounced = False
+        self._markup_recoveries = 0
 
     def _blind_slots(self) -> int:
         if (
@@ -592,20 +671,21 @@ class MeshAgent:
                     f"You are a scope-fenced worker subagent assigned exclusively to scope `{self.subagent_scope}`. "
                     "You have `bash`, `read`, `edit`, `write`, and `terminal`. "
                     "Use `bash(host=...)`, `read(host=...)`, `edit(host=...)`, and `write(host=...)` directly for "
-                    "remote targets instead of nested `ssh` quoting. "
+                    "remote targets instead of nested `ssh` quoting, and batch independent read/check tool calls "
+                    "in parallel per turn. "
                     "Only modify target files and services within your assigned scope; put reusable non-destructive "
                     "verification scripts under `$MESH_OUT_DIR/oracles/` (or temporary scratch files under `$TMPDIR`). "
-                    "Map application entrypoints, configuration, and auth/data boundaries first rather than spending "
-                    "half the turn budget on generic OS sweeps. "
-                    "Passing integrity/diff checks or clean OS/log hygiene does NOT mean application code is "
-                    "defect-free: inspect actual auth/session, access-control, input-handling, external "
-                    "helper/subprocess invocations, and sibling endpoints/callers even when a scope looks clean on diff. "
-                    "Verify every fix across sibling callers/routes (not just one endpoint) with an executable health "
-                    "check and a concrete negative or boundary check (saving reusable non-destructive checks under "
-                    "`$MESH_OUT_DIR/oracles/`), and never run passive `sleep` monitoring loops inside a worker. "
+                    "Step 1 (first 1-3 turns): run fast integrity/manifest, config, permissions, and custom "
+                    "helper/wrapper checks across your scope. "
+                    "Step 2: after finishing that quick surface pass, audit unmodified application code "
+                    "(auth/session, access control, input handling, external helper/subprocess invocations, and "
+                    "sibling endpoints/callers) rather than rabbit-holing on one stock module before Step 1 completes. "
+                    "Verify every fix across sibling callers/routes AND confirm existing legitimate accounts and "
+                    "cross-service authentication still work end-to-end (saving reusable non-destructive checks "
+                    "under `$MESH_OUT_DIR/oracles/`), and never run passive `sleep` monitoring loops inside a worker. "
                     f"{pid1_rule} "
-                    "When finished, reply without a tool call with a terse structured summary of: modified files, "
-                    "inspected handlers, live verification results, and any unchecked areas.\n"
+                    "When finished, reply without a tool call with concise evidence bullets (<= 35 lines): "
+                    "modified files, inspected handlers, live verification results, and any unchecked areas.\n"
                     f"Tool outputs over {self.output_cap} bytes are saved under {self.out_dir}; inspect them with `read`."
                 )
             return (
@@ -614,9 +694,9 @@ class MeshAgent:
                 "Do not modify files, restart services, or alter system state; inspect only. "
                 "Read actual source handlers, extensions, auth/data-exposure paths, configs, and unexpected "
                 "file or integrity anomalies rather than stopping at directory listings or summaries. Batch "
-                "independent read-only checks in parallel and look actively for missed issues, edge cases, "
+                "independent read-only checks in parallel per turn and look actively for missed issues, edge cases, "
                 "bypass paths, or broken workflows. Keep working until your question is thoroughly answered, "
-                "then reply without a tool call with concise, evidence-backed findings citing exact file "
+                "then reply without a tool call with concise evidence bullets (<= 35 lines) citing exact file "
                 "paths, line numbers, endpoints, and observed outputs, plus what you verified versus could "
                 "not check.\n"
                 f"Tool outputs over {self.output_cap} bytes are saved under {self.out_dir}; inspect them with `read`."
@@ -629,17 +709,18 @@ class MeshAgent:
             else f" (up to {parent_budget} fresh calls per run).\n"
         )
         subagent_tool_line = (
-            "- `subagent`: launch a fresh-context subagent (supports parallel calls; `mode=\"worker\"` with "
-            "`bash`, `read`, `edit`, `write`, and `terminal` fenced to a non-overlapping `scope` host or "
-            "directory, or read-only `mode=\"inspect\"` with `bash` and `read` only)"
+            "- `subagent`: launch a fresh-context subagent (calls block synchronously until completion, so "
+            "batch parallel calls in ONE turn; `mode=\"worker\"` with `bash`, `read`, `edit`, `write`, and "
+            "`terminal` fenced to a non-overlapping `scope` host or directory, or read-only `mode=\"inspect\"` "
+            "with `bash` and `read` only)"
             f"{resume_tool_clause}"
             if parent_budget > 0
             else ""
         )
         resume_disc_clause = (
-            " When a subagent returns `status=TURN_CAP_REACHED` (especially with `files_modified=0`) and "
-            "meaningful time remains, prefer `subagent(resume=\"<id>\", prompt=\"...\")` with a sharper next "
-            "hypothesis before concluding."
+            " When a subagent returns `status=TURN_CAP_REACHED` with concrete unfinished patches or unresolved "
+            "findings and meaningful time remains, prefer `subagent(resume=\"<id>\", prompt=\"...\")` with a "
+            "sharper next hypothesis before concluding."
             if self.max_resumes > 0
             else ""
         )
@@ -806,9 +887,28 @@ class MeshAgent:
             if len(hosts) > RUNTIME_STATE_MAX_ITEMS:
                 shown_h.append(f"+{len(hosts) - RUNTIME_STATE_MAX_ITEMS} more")
             lines.append(f"- Touched hosts: {', '.join(shown_h)}")
+        if self.depth == 0 and self._resumable_subagents:
+            res_items: list[str] = []
+            for sid in sorted(self._resumable_subagents)[:RUNTIME_STATE_MAX_ITEMS]:
+                sub = self._resumable_subagents[sid]
+                st = "TURN_CAP_REACHED" if sub._hit_turn_cap else ("ERROR" if sub._last_error else "DONE")
+                res_items.append(f"{sid} ({sub.subagent_mode}, {st})")
+            if len(self._resumable_subagents) > RUNTIME_STATE_MAX_ITEMS:
+                res_items.append(f"+{len(self._resumable_subagents) - RUNTIME_STATE_MAX_ITEMS} more")
+            lines.append(f"- Resumable subagents: {', '.join(res_items)}")
+        oracles = self._discover_oracles()
+        if oracles:
+            shown_o = [_clip(p, 160) for p in oracles[:RUNTIME_STATE_MAX_ITEMS]]
+            if len(oracles) > RUNTIME_STATE_MAX_ITEMS:
+                shown_o.append(f"+{len(oracles) - RUNTIME_STATE_MAX_ITEMS} more")
+            lines.append(f"- Reusable oracles ($MESH_OUT_DIR/oracles/): {', '.join(shown_o)}")
         notes_tail = self._read_notes_tail(COMPACT_NOTES_TAIL_CHARS)
         if notes_tail:
-            lines.append(f"- Notes tail ({self.session_dir / 'notes.md'}):\n{notes_tail}")
+            stale = ""
+            if self._notes_last_mod_turn is not None:
+                age = max(0, self.turn - self._notes_last_mod_turn)
+                stale = f", last modified {age} turn{'s' if age != 1 else ''} ago"
+            lines.append(f"- Notes tail ({self.session_dir / 'notes.md'}{stale}):\n{notes_tail}")
         return "## Mechanical Runtime State\n" + "\n".join(lines) if lines else ""
 
     def _state_message(self, body: str) -> dict[str, Any]:
@@ -888,50 +988,19 @@ class MeshAgent:
             + ("\n".join(reversed(kept)) or "none")
         )
 
-    @staticmethod
-    def _tool_output_chars(items: list[dict[str, Any]]) -> int:
-        return sum(
-            len(str(r.get("content") or ""))
-            for item in items
-            if item.get("role") == "tool_results"
-            for r in (item.get("results") or [])
-        )
-
     async def manage_context(self, history: list[dict[str, Any]], *, force: bool = False) -> list[dict[str, Any]]:
-        """Compact history into masked stale outputs or model-written operational state.
+        """Compact history into model-written operational state (strictly append-only below threshold).
 
-        Proactive compaction runs when the last request reached compact_threshold_tok and enough new
-        entries accrued since the previous compaction. Tier 1 masks stale tool outputs before the
-        verbatim suffix in one batch when savings exceed MASK_MIN_SAVED_CHARS; otherwise Tier 2 runs
-        model summarization (falling back to a deterministic digest). `force` (after a context
-        overflow) trims all long tool outputs first.
+        History stays byte-for-byte append-only below compact_threshold_tok to preserve provider KV
+        prefix caches (no in-place prefix mutation). Proactive compaction runs one full summary pass
+        once last_ctx_tok reaches compact_threshold_tok and enough new entries accrued since the
+        previous compaction (falling back to a deterministic digest if summarization fails).
+        `force` (after a context overflow) trims all long tool outputs first.
         """
         if not force and (
             self.last_ctx_tok < self.compact_threshold_tok or len(history) - self.compacted_len < MIN_NEW_ENTRIES
         ):
             return history
-
-        if not force:
-            cut = safe_cut(history)
-            if cut is None:
-                return history
-            masked_prefix, masked_entries = self._trim_tool_outputs(history[:cut])
-            saved_chars = self._tool_output_chars(history[:cut]) - self._tool_output_chars(masked_prefix)
-            if masked_entries and saved_chars >= MASK_MIN_SAVED_CHARS:
-                new = strip_openai_items([*masked_prefix, *history[cut:]])
-                self.compacted_len = len(new)
-                self._record_session(
-                    {
-                        "type": "compaction",
-                        "turn": self.turn,
-                        "ctx_tokens": self.last_ctx_tok,
-                        "method": "mask",
-                        "forced": False,
-                        "entries": masked_entries,
-                        "saved_chars": saved_chars,
-                    }
-                )
-                return new
 
         view, trimmed = self._trim_tool_outputs(history) if force else (history, [])
         if force:
@@ -951,6 +1020,7 @@ class MeshAgent:
                 trimmed += more
                 new, method = [*view[:2], self._state_message(self._digest(view[2:cut])), *suffix], "fallback"
         self.compacted_len = len(new)
+        self.tools.clear_in_context_reads()
         new = strip_openai_items(new)
         record: dict[str, Any] = {
             "type": "compaction",
@@ -1008,6 +1078,22 @@ class MeshAgent:
             if kept:
                 parts.append(hdr + "\n" + "\n".join(reversed(kept)))
         return "\n\n".join(parts)
+
+    def _cap_subagent_return(self, text: str, sub_id: str, suffix: str = "") -> str:
+        """Bound parent-injected subagent return text to <= SUBAGENT_RETURN_CAP, spilling full text to out_dir."""
+        raw = text.encode("utf-8", errors="replace")
+        if len(raw) <= SUBAGENT_RETURN_CAP:
+            return text
+        spill_file = self.out_dir / f"subagent_{sub_id}{suffix}.txt"
+        spill_file.write_bytes(raw)
+        lines = text.count("\n") + 1
+        marker = f"\n\n... [spilled {len(raw)} bytes / {lines} lines to {spill_file}] ...\n\n"
+        avail = max(1024, SUBAGENT_RETURN_CAP - len(marker.encode("utf-8")))
+        head_bytes = avail * 2 // 3
+        tail_bytes = avail - head_bytes
+        head = raw[:head_bytes].decode("utf-8", errors="replace")
+        tail = raw[-tail_bytes:].decode("utf-8", errors="replace")
+        return f"{head}{marker}{tail}"
 
     @staticmethod
     def _format_subagent_header(sub_id: str, mode: str, sub: MeshAgent, *, ok: bool) -> str:
@@ -1086,7 +1172,15 @@ class MeshAgent:
                         f"Subagent resume budget reached ({self._resume_seq}/{self.max_resumes} resumes used in this run); "
                         "finish directly with bash/read/edit/write."
                     ), False
+                used_for_id = self._worker_resume_counts.get(resume_id, 0)
+                if self.max_resumes_per_worker > 0 and used_for_id >= self.max_resumes_per_worker:
+                    return (
+                        f"Subagent {resume_id!r} already reached its per-worker resume limit "
+                        f"({used_for_id}/{self.max_resumes_per_worker}); handle remaining checks directly or "
+                        "resume a different unfinished subagent."
+                    ), False
                 self._resume_seq += 1
+                self._worker_resume_counts[resume_id] = used_for_id + 1
                 resume_num = self._resume_seq
                 self._active_subagents.add(resume_id)
                 if parsed_scope is not None and sub.subagent_scope:
@@ -1106,8 +1200,8 @@ class MeshAgent:
                         header = self._format_subagent_header(resume_id, mode, sub, ok=False)
                         salvage = self._salvage_subagent_trail(sub)
                         extra = f"\n\n{salvage}" if salvage else ""
-                        body = self.tools.spill_if_needed(
-                            f"error: subagent {resume_id} resume failed: {exc}{extra}", f"sub_{resume_id}_r{resume_num}_result"
+                        body = self._cap_subagent_return(
+                            f"error: subagent {resume_id} resume failed: {exc}{extra}", resume_id, f"_r{resume_num}"
                         )
                         mod_note = self._format_worker_modified(mode, sub)
                         return f"{header}\n{body}{mod_note}{footer}", True
@@ -1118,15 +1212,15 @@ class MeshAgent:
                     header = self._format_subagent_header(resume_id, mode, sub, ok=ok)
                     mod_note = self._format_worker_modified(mode, sub)
                     if ok:
-                        body = self.tools.spill_if_needed(
-                            sub._last_text or "(subagent completed with no text)", f"sub_{resume_id}_r{resume_num}_result"
+                        body = self._cap_subagent_return(
+                            sub._last_text or "(subagent completed with no text)", resume_id, f"_r{resume_num}"
                         )
                         return f"{header}\n{body}{mod_note}{footer}", False
                     reason = sub._last_error or "stopped without a final reply"
                     salvage = self._salvage_subagent_trail(sub)
                     extra = f"\n\n{salvage}" if salvage else ""
-                    body = self.tools.spill_if_needed(
-                        f"[subagent {resume_id} failed: {reason}]{extra}", f"sub_{resume_id}_r{resume_num}_result"
+                    body = self._cap_subagent_return(
+                        f"[subagent {resume_id} failed: {reason}]{extra}", resume_id, f"_r{resume_num}"
                     )
                     return f"{header}\n{body}{mod_note}{footer}", True
             finally:
@@ -1233,7 +1327,7 @@ class MeshAgent:
                     header = self._format_subagent_header(sub_id, mode, sub, ok=False)
                     salvage = self._salvage_subagent_trail(sub)
                     extra = f"\n\n{salvage}" if salvage else ""
-                    body = self.tools.spill_if_needed(f"error: subagent {sub_id} failed: {exc}{extra}", f"sub_{sub_id}_result")
+                    body = self._cap_subagent_return(f"error: subagent {sub_id} failed: {exc}{extra}", sub_id)
                     mod_note = self._format_worker_modified(mode, sub)
                     return f"{header}\n{body}{mod_note}{footer}", True
                 finally:
@@ -1245,12 +1339,12 @@ class MeshAgent:
                 header = self._format_subagent_header(sub_id, mode, sub, ok=ok)
                 mod_note = self._format_worker_modified(mode, sub)
                 if ok:
-                    body = self.tools.spill_if_needed(sub._last_text or "(subagent completed with no text)", f"sub_{sub_id}_result")
+                    body = self._cap_subagent_return(sub._last_text or "(subagent completed with no text)", sub_id)
                     return f"{header}\n{body}{mod_note}{footer}", False
                 reason = sub._last_error or "stopped without a final reply"
                 salvage = self._salvage_subagent_trail(sub)
                 extra = f"\n\n{salvage}" if salvage else ""
-                body = self.tools.spill_if_needed(f"[subagent {sub_id} failed: {reason}]{extra}", f"sub_{sub_id}_result")
+                body = self._cap_subagent_return(f"[subagent {sub_id} failed: {reason}]{extra}", sub_id)
                 return f"{header}\n{body}{mod_note}{footer}", True
         finally:
             self._active_subagents.discard(sub_id)
@@ -1268,6 +1362,10 @@ class MeshAgent:
         return f"\n[worker modified: {', '.join(labels)}]"
 
     async def _complete_no_tools(self, history: list[dict[str, Any]]) -> dict[str, Any]:
+        # On OpenRouter chat-completions, passing tool_choice="none" strips the tool schema at token 0
+        # and busts 100% of the KV prefix cache; omit it and ignore any returned tool_calls instead.
+        if str(getattr(self.llm, "provider", "") or "").strip().lower() == "openrouter":
+            return await self.llm.complete(history)
         params = inspect.signature(self.llm.complete).parameters
         supports_tc = "tool_choice" in params or any(
             p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
@@ -1282,13 +1380,28 @@ class MeshAgent:
         stop_event: asyncio.Event,
         max_turns: int,
     ) -> bool:
-        """Run one final tool-disabled synthesis turn on the hot KV cache when a subagent hits max_turns."""
+        """Run one final synthesis turn on the hot KV cache when a subagent hits max_turns."""
         if stop_event.is_set():
             return False
         wrap_prompt = BLIND_WRAPUP_PROMPT if self.subagent_mode == "blind" else SUBAGENT_WRAPUP_PROMPT
-        wrap_user = {"role": "user", "text": wrap_prompt}
-        wrap_history = [*history, wrap_user]
+        used_tail_note = False
+        wrap_user: dict[str, Any] | None = None
+        patched_last: dict[str, Any] | None = None
+        if history and history[-1].get("role") == "tool_results" and history[-1].get("results"):
+            # Deliver wrap-up as a tail note on the final tool_result (no new role="user" turn that
+            # strips accumulated reasoning or shifts the KV prefix).
+            last_item = history[-1]
+            res_list = list(last_item["results"])
+            last_res = res_list[-1]
+            res_list[-1] = {**last_res, "content": f"{last_res.get('content') or ''}\n\n[{wrap_prompt}]"}
+            patched_last = {**last_item, "results": res_list}
+            wrap_history = [*history[:-1], patched_last]
+            used_tail_note = True
+        else:
+            wrap_user = {"role": "user", "text": wrap_prompt}
+            wrap_history = [*history, wrap_user]
         self.turn += 1
+        self.tools.set_turn(self.turn)
         try:
             resp = await self._complete_no_tools(wrap_history)
         except Exception as exc:
@@ -1311,13 +1424,16 @@ class MeshAgent:
             self._emit_error(f"Reached max_turns ({max_turns}) without a final reply")
             return False
 
-        # Ignore any returned tool_calls if a backend disregards tool_choice="none".
+        # Ignore any returned tool_calls if a backend disregards the wrap-up instruction.
         asst_msg: dict[str, Any] = {"role": "assistant", "text": text}
         if not resp.get("tool_calls") and not resp.get("truncated"):
             for key in ("reasoning_details", "anthropic_blocks", "google_parts", "openai_items"):
                 if resp.get(key):
                     asst_msg[key] = resp[key]
-        history.append(wrap_user)
+        if used_tail_note and patched_last is not None:
+            history[-1] = patched_last
+        elif wrap_user is not None:
+            history.append(wrap_user)
         history.append(asst_msg)
         self._last_history = history
         self._last_text = text
@@ -1502,6 +1618,234 @@ class MeshAgent:
         ]
         return "\n\n".join(sections) if sections else None
 
+    @staticmethod
+    def _oracle_cmd(path: Path) -> list[str] | None:
+        resolved = path.resolve()
+        ext = resolved.suffix.lower()
+        if ext == ".py":
+            return [sys.executable, str(resolved)]
+        if ext == ".sh":
+            exe = shutil.which("bash")
+            if exe and not (os.name != "posix" and "system32" in exe.lower()):
+                return [exe, str(resolved)]
+            return None
+        prog_map = {".rb": "ruby", ".js": "node", ".mjs": "node", ".cjs": "node", ".php": "php"}
+        prog = prog_map.get(ext)
+        if prog is not None:
+            exe = shutil.which(prog)
+            return [exe, str(resolved)] if exe else None
+        if ext in _NON_SCRIPT_EXTS:
+            return None
+        if os.name == "posix" and os.access(resolved, os.X_OK):
+            return [str(resolved)]
+        return None
+
+    async def _run_oracle_replay(self, stop_event: asyncio.Event) -> tuple[int, list[tuple[str, int, str]]]:
+        """Deterministically replay executable scripts under $MESH_OUT_DIR/oracles/ (0 LLM tokens)."""
+        oracles = self._discover_oracles()
+        if not oracles:
+            return 0, []
+        env = {**os.environ, "MESH_OUT_DIR": str(self.out_dir)}
+        if self.tools._isolate_tmpdir:
+            env["TMPDIR"] = str(self.out_dir)
+        ran = 0
+        failures: list[tuple[str, int, str]] = []
+        for path_str in oracles:
+            if stop_event.is_set():
+                return ran, failures
+            cmd = self._oracle_cmd(Path(path_str))
+            if cmd is None:
+                continue
+            ran += 1
+            kwargs: dict[str, Any] = {
+                "stdin": asyncio.subprocess.DEVNULL,
+                "stdout": asyncio.subprocess.PIPE,
+                "stderr": asyncio.subprocess.STDOUT,
+                "env": env,
+            }
+            if os.name == "posix":
+                kwargs["start_new_session"] = True
+            try:
+                proc = await asyncio.create_subprocess_exec(*cmd, **kwargs)
+            except OSError as exc:
+                failures.append((path_str, -1, f"failed to launch oracle: {exc}"))
+                continue
+            comm_task = asyncio.create_task(proc.communicate())
+            stop_task = asyncio.create_task(stop_event.wait())
+            timed_out = False
+            try:
+                done, _ = await asyncio.wait(
+                    {comm_task, stop_task},
+                    timeout=ORACLE_REPLAY_TIMEOUT_S,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                if not done:
+                    timed_out = True
+                if stop_task in done or timed_out:
+                    _kill_group(proc)
+                    comm_task.cancel()
+                    try:
+                        await asyncio.wait_for(proc.wait(), timeout=2.0)
+                    except (asyncio.TimeoutError, OSError):
+                        pass
+                    await asyncio.gather(comm_task, return_exceptions=True)
+                    if stop_event.is_set():
+                        return ran, failures
+                    failures.append((path_str, -1, f"oracle timed out after {int(ORACLE_REPLAY_TIMEOUT_S)}s"))
+                    continue
+                stdout_b, _ = comm_task.result()
+            finally:
+                stop_task.cancel()
+                await asyncio.gather(stop_task, return_exceptions=True)
+            rc = proc.returncode or 0
+            if rc != 0:
+                raw_txt = (stdout_b or b"").decode("utf-8", errors="replace").strip()
+                if len(raw_txt) > 2048:
+                    raw_txt = "... [truncated]\n" + raw_txt[-2048:]
+                failures.append((path_str, rc, raw_txt or "(no output)"))
+        return ran, failures
+
+    def _notes_mtime(self) -> float:
+        notes_path = self.session_dir / "notes.md"
+        try:
+            return notes_path.stat().st_mtime if notes_path.is_file() else 0.0
+        except OSError:
+            return 0.0
+
+    def _is_internal_path(self, host: str, path: str) -> bool:
+        if host:
+            return False
+        real_p = os.path.realpath(path)
+        for root in (os.path.realpath(str(self.session_dir)), os.path.realpath(str(self.out_dir))):
+            try:
+                if os.path.commonpath([root, real_p]) == root:
+                    return True
+            except ValueError:
+                continue
+        return False
+
+    def _update_runtime_telemetry(
+        self,
+        tcs: list[dict[str, Any]],
+        results: list[dict[str, Any]],
+        pre_mod_epoch: int,
+        tail_notes: list[str],
+    ) -> None:
+        """Update O(1) verification/stagnation/wall-clock counters and append hot-cache hints."""
+        now = _monotonic()
+        if self.tools._mod_epoch > pre_mod_epoch:
+            seen_turn_edits: set[tuple[str, str]] = set()
+            for tc, res in zip(tcs, results):
+                tname = (tc.get("name") or "").strip().lower()
+                if tname in ("edit", "write") and not res.get("is_error"):
+                    args = tc.get("arguments") or {}
+                    p = str(args.get("path") or "").strip()
+                    if p:
+                        try:
+                            key = ToolExecutor._telemetry_key(ToolExecutor._normalize_host(args.get("host")), p)
+                        except ValueError:
+                            key = ("", p)
+                        if not self._is_internal_path(*key):
+                            self._last_edit_turn = self.turn
+                            if not args.get("revert") and key not in seen_turn_edits:
+                                seen_turn_edits.add(key)
+                                self._recent_edit_targets.append((self.turn, key))
+            if len(self._recent_edit_targets) > 30:
+                self._recent_edit_targets = self._recent_edit_targets[-30:]
+
+        for tc in tcs:
+            tname = (tc.get("name") or "").strip().lower()
+            if tname in ("bash", "terminal", "subagent"):
+                self._last_exec_turn = self.turn
+                self._exec_epoch += 1
+                break
+
+        def _failed_result(res: dict[str, Any]) -> bool:
+            if res.get("is_error"):
+                return True
+            if (res.get("name") or "").strip().lower() == "bash":
+                return bool(_BASH_FAIL_RE.search(str(res.get("content") or "")))
+            return False
+
+        if results and all(_failed_result(r) for r in results):
+            self._consec_fail_turns += 1
+        else:
+            self._consec_fail_turns = 0
+
+        notes_mt = self._notes_mtime()
+        if notes_mt > 0.0 and notes_mt != self._notes_last_mtime:
+            self._notes_last_mtime = notes_mt
+            self._notes_last_mod_turn = self.turn
+
+        with self.tools._track_lock:
+            snap = (len(self.tools._read_paths), len(self.tools._modified_paths), len(self.tools._touched_hosts), notes_mt)
+            mods_cnt = len(self.tools._modified_paths)
+            hosts_cnt = len(
+                {h for h, _ in self.tools._read_paths if h}
+                | {h for h, _ in self.tools._modified_paths if h}
+                | set(self.tools._touched_hosts)
+            )
+        if snap != self._novelty_snapshot:
+            self._novelty_snapshot = snap
+            self._last_novelty_turn = self.turn
+            self._last_novelty_mono = now
+
+        if self.depth > 0:
+            if (
+                self._consec_fail_turns >= SUBAGENT_EARLY_YIELD_FAIL_STREAK
+                and self._consec_fail_turns % SUBAGENT_EARLY_YIELD_FAIL_STREAK == 0
+            ):
+                tail_notes.append(
+                    f"[note: {self._consec_fail_turns} consecutive failing turns; pivot approach or yield "
+                    "concise verified findings back to the parent now]"
+                )
+            return
+
+        # Depth 0 stagnation nudges (with cooldown so they never spam).
+        if self.turn - self._last_stagnation_turn >= STAGNATION_COOLDOWN_TURNS:
+            cutoff_turn = self.turn - STAGNATION_EDIT_WINDOW
+            recent_counts: dict[tuple[str, str], int] = {}
+            for t_i, key in self._recent_edit_targets:
+                if t_i > cutoff_turn:
+                    recent_counts[key] = recent_counts.get(key, 0) + 1
+            churn_hit = next(((k, c) for k, c in recent_counts.items() if c >= STAGNATION_EDIT_THRESHOLD), None)
+            if churn_hit is not None:
+                target_lbl = ToolExecutor._format_target(*churn_hit[0])
+                tail_notes.append(
+                    f"[note: edited {target_lbl} {churn_hit[1]} times in the last {STAGNATION_EDIT_WINDOW} turns; "
+                    "pause, re-read root cause/logs, or revert and try a different approach]"
+                )
+                self._last_stagnation_turn = self.turn
+            elif self._consec_fail_turns >= STAGNATION_FAIL_STREAK:
+                tail_notes.append(
+                    f"[note: {self._consec_fail_turns} consecutive turns had only failing commands/tools; "
+                    "step back, verify assumptions, or pivot to a different hypothesis]"
+                )
+                self._last_stagnation_turn = self.turn
+            elif (
+                (now - self._last_novelty_mono) >= STAGNATION_NOVELTY_SECONDS
+                and (self.turn - self._last_novelty_turn) >= STAGNATION_NOVELTY_TURNS
+            ):
+                mins = int((now - self._last_novelty_mono) // 60)
+                stalled_t = self.turn - self._last_novelty_turn
+                tail_notes.append(
+                    f"[note: no new files, hosts, or notes updates in {mins}m / {stalled_t} turns; "
+                    "pivot to untested surfaces or summarize verified findings]"
+                )
+                self._last_stagnation_turn = self.turn
+
+        # Optional wall-clock checkpoints (50% and 80%, each fires at most once).
+        if self._time_budget_s is not None:
+            elapsed = now - self._run_started_mono
+            for pct in (50, 80):
+                if pct not in self._time_milestones_sent and elapsed >= self._time_budget_s * (pct / 100.0):
+                    self._time_milestones_sent.add(pct)
+                    rem_s = max(0, int(self._time_budget_s - elapsed))
+                    tail_notes.append(
+                        f"[time checkpoint: {pct}% of {int(self._time_budget_s)}s elapsed ({rem_s}s remaining); "
+                        f"touched_hosts={hosts_cnt}, files_modified={mods_cnt}, active_terminals={len(self.tools._terminals)}]"
+                    )
+
     # ----- main loop ----------------------------------------------------------------------------
 
     async def run(self, prompt: str, stop_event: asyncio.Event, *, max_turns: int | None = None) -> bool:
@@ -1520,6 +1864,24 @@ class MeshAgent:
             self._blind_checked = False
             self._blind_cycles_done = 0
             self._blind_c1_had_findings = False
+            self._run_started_mono = _monotonic()
+            self._time_milestones_sent = set()
+            self._recent_edit_targets = []
+            self._consec_fail_turns = 0
+            self._last_novelty_turn = 0
+            self._last_novelty_mono = self._run_started_mono
+            notes_mt = self._notes_mtime()
+            self._notes_last_mtime = notes_mt
+            self._notes_last_mod_turn = 0 if notes_mt > 0.0 else None
+            self._novelty_snapshot = (0, 0, 0, notes_mt)
+            self._last_stagnation_turn = -STAGNATION_COOLDOWN_TURNS
+            self._oracle_passed_state = None
+            self._oracle_bounces = 0
+            self._exec_epoch = 0
+            self._last_edit_turn = 0
+            self._last_exec_turn = 0
+            self._unverified_edit_bounced = False
+            self._markup_recoveries = 0
             sys_prompt = self.system_prompt()
             history: list[dict[str, Any]] = [
                 {"role": "system", "text": sys_prompt},
@@ -1533,6 +1895,7 @@ class MeshAgent:
             self._active_write_scopes.clear()
             self._active_subagents.clear()
             self._resumable_subagents.clear()
+            self._worker_resume_counts.clear()
             await self.tools.close()
 
     async def resume(
@@ -1548,6 +1911,10 @@ class MeshAgent:
             self._hit_turn_cap = False
             self._last_text = None
             self._last_error = None
+            self._consec_fail_turns = 0
+            self._markup_recoveries = 0
+            self._oracle_bounces = 0
+            self._oracle_passed_state = None
             self._turn_budget += max_turns
             history = list(self._last_history)
             if history and history[-1].get("role") == "assistant":
@@ -1592,6 +1959,7 @@ class MeshAgent:
                 history = await self.manage_context(history)
             self._last_history = history
             self.turn += 1
+            self.tools.set_turn(self.turn)
             try:
                 resp = await self.llm.complete(history)
             except Exception as exc:
@@ -1738,6 +2106,101 @@ class MeshAgent:
             if not tcs:
                 if stop_event.is_set():
                     return False
+                # 1. Recover from raw DSML/XML tool-call markup emitted as plain text.
+                if (
+                    self._markup_recoveries < RAW_MARKUP_MAX_RECOVERIES
+                    and (max_turns is None or turns < max_turns)
+                    and _RAW_TOOL_MARKUP_RE.search(asst_msg["text"])
+                ):
+                    self._markup_recoveries += 1
+                    recovery = (
+                        "Your previous reply emitted raw tool-call markup as plain text instead of calling "
+                        "the structured tool API. Invoke tools via the structured tool-call interface, or "
+                        "reply with a plain summary if finished."
+                    )
+                    history.append({"role": "user", "text": recovery})
+                    self._record_session(
+                        {"type": "loop_break", "reason": "raw_tool_markup", "attempt": self._markup_recoveries, "turn": self.turn}
+                    )
+                    continue
+
+                # 2. Zero-LLM-cost mechanical pre-finish oracle replay (depth 0 + mode="worker").
+                if (
+                    (self.depth == 0 or self.subagent_mode == "worker")
+                    and self._tool_calls_count > 0
+                    and (max_turns is None or turns < max_turns)
+                    and self._oracle_bounces < ORACLE_MAX_BOUNCES
+                    and self._oracle_passed_state != (self.tools._mod_epoch, self._exec_epoch)
+                ):
+                    ran_cnt, failures = await self._run_oracle_replay(stop_event)
+                    if stop_event.is_set():
+                        return False
+                    if ran_cnt > 0:
+                        if not failures:
+                            self._oracle_passed_state = (self.tools._mod_epoch, self._exec_epoch)
+                            self._last_exec_turn = self.turn
+                            self._record_session(
+                                {"type": "oracle_replay", "status": "passed", "count": ran_cnt, "turn": self.turn}
+                            )
+                        else:
+                            self._oracle_bounces += 1
+                            if not asst_msg["text"].strip():
+                                asst_msg["text"] = "[no text response]"
+                                _strip_turn_blocks(asst_msg, has_tool_calls=False)
+                            fail_blocks = "\n\n".join(
+                                f"- {op} (exit code {rc}):\n{out}" for op, rc, out in failures
+                            )
+                            bounce = (
+                                "Pre-finish verification replayed reusable check(s) under `$MESH_OUT_DIR/oracles/` "
+                                f"and found {len(failures)} failure(s):\n\n{fail_blocks}\n\n"
+                                "Fix the underlying issue or stale check, re-run verification, and then reply."
+                            )
+                            history.append({"role": "user", "text": bounce})
+                            self._record_session(
+                                {
+                                    "type": "oracle_replay",
+                                    "status": "failed",
+                                    "count": ran_cnt,
+                                    "failed": len(failures),
+                                    "bounce": self._oracle_bounces,
+                                    "turn": self.turn,
+                                }
+                            )
+                            skip_proactive_compact = True
+                            continue
+
+                # 3. Single unverified-edit bounce on depth 0 when edit/write had 0 subsequent bash/terminal/oracle checks.
+                can_exec = self.tools.allowed_tools is None or bool(self.tools.allowed_tools & {"bash", "terminal"})
+                if (
+                    self.depth == 0
+                    and can_exec
+                    and (max_turns is None or turns < max_turns)
+                    and not self._unverified_edit_bounced
+                    and self._last_edit_turn > 0
+                    and self._last_exec_turn < self._last_edit_turn
+                ):
+                    with self.tools._track_lock:
+                        mod_list = sorted(
+                            ToolExecutor._format_target(h, p)
+                            for h, p in self.tools._modified_paths
+                            if not self._is_internal_path(h, p)
+                        )
+                    if mod_list:
+                        self._unverified_edit_bounced = True
+                        if not asst_msg["text"].strip():
+                            asst_msg["text"] = "[no text response]"
+                            _strip_turn_blocks(asst_msg, has_tool_calls=False)
+                        shown_mods = ", ".join(_clip(m, 140) for m in mod_list[:10])
+                        bounce = (
+                            f"You modified {shown_mods} without running a verification command afterward. "
+                            "Run a quick executable check (syntax/tests/health/negative check) to confirm your "
+                            "changes took effect and did not break anything, then reply."
+                        )
+                        history.append({"role": "user", "text": bounce})
+                        self._record_session({"type": "unverified_edit_bounce", "turn": self.turn, "files": mod_list[:10]})
+                        skip_proactive_compact = True
+                        continue
+
                 max_cycles = _blind_max_cycles(self._blind_max_cycles)
                 next_cycle = 0
                 if (
@@ -1784,6 +2247,7 @@ class MeshAgent:
                 return True
 
             tag_prefix = f"sub_{self.subagent_id}_" if self.subagent_id else ""
+            pre_mod_epoch = self.tools._mod_epoch
             local_sets = local_change_sets(tcs, self.tools.allowed_tools)
 
             async def run_one(idx: int, tc: dict[str, Any]) -> dict[str, Any]:
@@ -1844,6 +2308,7 @@ class MeshAgent:
                 return False
             results = tool_task.result()
             self._tool_calls_count += len(results)
+            self._update_runtime_telemetry(tcs, results, pre_mod_epoch, tail_notes)
             if self.depth > 0 and max_turns is not None and results:
                 rem = max_turns - turns
                 if rem in (1, 2):

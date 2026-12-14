@@ -310,15 +310,33 @@ async def test_cycle2_guards_no_new_edits_max_cycles_1_worker_edits_and_never_lo
         async def complete(self, history):
             self.n += 1
             if self.n == 1:
-                return _reply(None, [{"id": "e1", "name": "edit", "arguments": {"path": str(a_py), "old_text": "v = 0", "new_text": "v = 1"}}])
+                return _reply(
+                    None,
+                    [
+                        {"id": "e1", "name": "edit", "arguments": {"path": str(a_py), "old_text": "v = 0", "new_text": "v = 1"}},
+                        {"id": "b1", "name": "bash", "arguments": {"command": "echo ok"}},
+                    ],
+                )
             if self.n == 2:
                 return _reply("Draft 1")
             if self.n == 3:
-                return _reply(None, [{"id": "e2", "name": "edit", "arguments": {"path": str(a_py), "old_text": "v = 1", "new_text": "v = 2"}}])
+                return _reply(
+                    None,
+                    [
+                        {"id": "e2", "name": "edit", "arguments": {"path": str(a_py), "old_text": "v = 1", "new_text": "v = 2"}},
+                        {"id": "b2", "name": "bash", "arguments": {"command": "echo ok"}},
+                    ],
+                )
             if self.n == 4:
                 return _reply("Draft 2")
             if self.n == 5:
-                return _reply(None, [{"id": "e3", "name": "edit", "arguments": {"path": str(a_py), "old_text": "v = 2", "new_text": "v = 3"}}])
+                return _reply(
+                    None,
+                    [
+                        {"id": "e3", "name": "edit", "arguments": {"path": str(a_py), "old_text": "v = 2", "new_text": "v = 3"}},
+                        {"id": "b3", "name": "bash", "arguments": {"command": "echo ok"}},
+                    ],
+                )
             return _reply("Draft 3")
 
     llm_mc1 = EditAfterC1LLM()
@@ -374,7 +392,13 @@ async def test_cycle2_guards_no_new_edits_max_cycles_1_worker_edits_and_never_lo
         async def complete(self, history):
             self.n += 1
             if self.n == 1:
-                return _reply(None, [{"id": "e1", "name": "edit", "arguments": {"path": str(w_file), "old_text": "x = 1", "new_text": "x = 2"}}])
+                return _reply(
+                    None,
+                    [
+                        {"id": "e1", "name": "edit", "arguments": {"path": str(w_file), "old_text": "x = 1", "new_text": "x = 2"}},
+                        {"id": "b1", "name": "bash", "arguments": {"command": "echo ok"}},
+                    ],
+                )
             if self.n == 2:
                 return _reply("Draft 1")
             if self.n == 3:

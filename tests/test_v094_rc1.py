@@ -85,7 +85,13 @@ async def test_batch_local_edits_syntax_hint_and_revert_keep_localfiles_in_sync(
                 )
             return _reply("all done")
 
-    agent = MeshAgent(llm=BatchRevertLLM(), emit=lambda _: None, session_dir=tmp_path / "sessions", max_subagents=0)
+    agent = MeshAgent(
+        llm=BatchRevertLLM(),
+        emit=lambda _: None,
+        session_dir=tmp_path / "sessions",
+        allowed_tools={"read", "edit", "write"},
+        max_subagents=0,
+    )
     assert await agent.run("Batch edit and revert", asyncio.Event()) is True
 
     # Turn 1: batched into 1 atomic save; e1 carries snippet + syntax warning; e2 gets concise header only.
@@ -139,7 +145,13 @@ async def test_same_turn_edit_and_revert_conflict_rejected_and_scope_fenced_batc
             return _reply("done")
 
     llm = ConflictLLM()
-    agent = MeshAgent(llm=llm, emit=lambda _: None, session_dir=tmp_path / "s1", max_subagents=0)
+    agent = MeshAgent(
+        llm=llm,
+        emit=lambda _: None,
+        session_dir=tmp_path / "s1",
+        allowed_tools={"read", "edit", "write"},
+        max_subagents=0,
+    )
     assert await agent.run("conflict", asyncio.Event()) is True
     assert llm.res["e1"]["is_error"] is True and llm.res["rv"]["is_error"] is True
     assert fa.read_text(encoding="utf-8") == "x = 2\ny = 2\n"
@@ -578,7 +590,7 @@ async def test_resume_budget_lock_safety_double_resume_scope_collision_and_cli_c
 def test_v094_prompt_upgrades_and_version(tmp_path, monkeypatch):
     monkeypatch.delenv("MESH_BLIND_FALSIFY", raising=False)
     monkeypatch.delenv("MESH_MAX_RESUMES", raising=False)
-    assert __version__ == "0.9.4-rc2"
+    assert __version__ == "0.9.5-rc1"
 
     parent_p = MeshAgent(llm=object(), emit=lambda _: None, session_dir=tmp_path / "p").system_prompt()
     worker_p = MeshAgent(
@@ -604,10 +616,10 @@ def test_v094_prompt_upgrades_and_version(tmp_path, monkeypatch):
     assert "status=TURN_CAP_REACHED" not in no_res_p
     assert "(up to 8 fresh calls per run)." in no_res_p
 
-    # Worker surfaces bash(host=...), entrypoint-first, anti-diff-fixation, sibling-path check, no sleep loops, and PID-1 discipline.
+    # Worker surfaces bash(host=...), 2-step ordering, sibling-path & cross-service auth check, no sleep loops, and PID-1 discipline.
     assert "bash(host=...)" in worker_p
-    assert "Map application entrypoints, configuration, and auth/data boundaries first" in worker_p
-    assert "Passing integrity/diff checks or clean OS/log hygiene does NOT mean application code is defect-free" in worker_p
+    assert "Step 1 (first 1-3 turns):" in worker_p
+    assert "Step 2: after finishing that quick surface pass, audit unmodified application code" in worker_p
     assert "Verify every fix across sibling callers/routes" in worker_p
     assert "never run passive `sleep` monitoring loops inside a worker" in worker_p
     assert "never `kill` or `pkill` PID 1" in worker_p

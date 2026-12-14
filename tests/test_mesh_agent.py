@@ -525,6 +525,7 @@ async def test_agent_recovers_from_cutoff_without_running_partial_tool_calls(tmp
         reply(None, good_call),  # normal response resets the cutoff counter
         *[reply("cut", truncated=True) for _ in range(MAX_CONTINUATIONS)],
         reply("finished"),
+        reply("verified finished"),  # handles 1 unverified-edit bounce
     ])
     events = []
     agent = MeshAgent(llm=llm, emit=events.append, session_dir=tmp_path / "sessions")
@@ -562,6 +563,14 @@ async def test_agent_runs_tool_without_mutating_history_or_ssh_config(tmp_path, 
             "reasoning": None,
             "tool_calls": [],
             "usage": {"input": 40, "cacheRead": 0, "output": 5},
+            "stop_reason": "end_turn",
+            "truncated": False,
+        },
+        {
+            "text": "verified done",
+            "reasoning": None,
+            "tool_calls": [],
+            "usage": {"input": 50, "cacheRead": 0, "output": 5},
             "stop_reason": "end_turn",
             "truncated": False,
         },
@@ -1291,8 +1300,8 @@ def test_default_compact_threshold_provider_default(provider, model, expected):
         ("tinker", "high", lambda b: b.get("tools") == [] and "tool_choice" not in b and b.get("output_config") == {"effort": "low"}),
         ("google", "high", lambda b: b.get("toolConfig") == {"functionCallingConfig": {"mode": "NONE"}} and b["generationConfig"]["thinkingConfig"]["thinkingLevel"] == "LOW"),
         ("google", "off", lambda b: b.get("toolConfig") == {"functionCallingConfig": {"mode": "NONE"}} and b["generationConfig"]["thinkingConfig"] == {"thinkingBudget": 0}),
-        ("openrouter", "high", lambda b: b.get("tool_choice") == "none" and b.get("reasoning") == {"effort": "low"} and len(b["tools"]) > 0),
-        ("openrouter", "off", lambda b: b.get("tool_choice") == "none" and b.get("reasoning") == {"enabled": False}),
+        ("openrouter", "high", lambda b: "tool_choice" not in b and b.get("reasoning") == {"effort": "low"} and len(b["tools"]) > 0),
+        ("openrouter", "off", lambda b: "tool_choice" not in b and b.get("reasoning") == {"enabled": False}),
     ],
 )
 async def test_complete_summary_tool_choice_none_and_effort_across_providers(monkeypatch, provider, effort, check):
@@ -1527,7 +1536,7 @@ def test_post_retry_after_numeric_http_date_capped_and_interruptible(monkeypatch
     assert llm2._wait_retry(10.0) is True
 
 
-async def test_tier1_batch_stale_output_masking_double_spill_and_hysteresis(tmp_path):
+async def test_proactive_compaction_avoids_inplace_prefix_masking_and_reuses_spill_on_force(tmp_path):
     llm = SummarizingLLM(summarize=lambda h: reply("## Objective, scope, and constraints\nsummarized"))
     events = []
     agent = compaction_agent(tmp_path, llm, events)
@@ -1541,30 +1550,28 @@ async def test_tier1_batch_stale_output_masking_double_spill_and_hysteresis(tmp_
         8,
         content=lambda i: spilled_stub if i == 0 else ("X" * 9000),
     ))
-    new = await agent.manage_context(history)
+    snap_before = json.dumps(history)
 
-    # Tier 1 masked stale outputs (>= 24KB saved) with zero LLM summary calls.
+    # Below threshold: strictly append-only, zero prefix mutation!
+    agent.last_ctx_tok = agent.compact_threshold_tok - 1
+    untouched = await agent.manage_context(history)
+    assert untouched is history
+    assert json.dumps(untouched) == snap_before
     assert llm.summary_requests == []
-    assert events == []
-    assert not any("openai_items" in m for m in new)
-    assert_tool_pairs_intact(new)
-    # Turn 0 reused the existing spill path (no redundant ctx_*.txt copy for spilled output).
-    t0_content = new[3]["results"][0]["content"]
-    assert str(spilled_log) in t0_content
-    # Recent suffix (last 3 turns = 6 entries) stayed untouched verbatim.
-    assert new[-1]["results"][0]["content"] == "X" * 9000
 
-    # Newly stale suffix turns (3 * 9KB > 24KB) trigger one more Tier-1 mask before Tier-2 summary.
-    for j in range(4):
-        new.extend(tool_turn(20 + j, content=f"tiny {j}"))
-    masked2 = await agent.manage_context(new)
-    assert llm.summary_requests == []
-    # Hysteresis: once no >= 24KB stale outputs remain, Tier 2 summary fires.
-    for j in range(4):
-        masked2.extend(tool_turn(30 + j, content=f"tiny {j}"))
-    summarized = await agent.manage_context(masked2)
+    # At threshold: goes straight to ONE clean summary compaction (no repeated in-place Tier-1 KV-busting masks).
+    agent.last_ctx_tok = agent.compact_threshold_tok
+    summarized = await agent.manage_context(history)
     assert len(llm.summary_requests) == 1
     assert summarized[2]["compaction"] is True
+    assert not any("openai_items" in m for m in summarized)
+    assert_tool_pairs_intact(summarized)
+    # Recent suffix (last 3 turns = 6 entries) stayed untouched verbatim.
+    assert summarized[-1]["results"][0]["content"] == "X" * 9000
+
+    # Forced overflow compaction still reuses existing spill paths without double-spilling ctx_*.txt.
+    trimmed_view, _ = agent._trim_tool_outputs(history)
+    assert str(spilled_log) in trimmed_view[3]["results"][0]["content"]
 
     # Failed empty-usage _summarize must NOT emit a zero-usage stdout message (protects cost_usd).
     events2 = []
@@ -2039,8 +2046,8 @@ def test_parent_cancel_propagates_to_forked_subagent_llms():
 # ----- v0.9.0-rc1 tests ---------------------------------------------------------------------
 
 
-def test_version_is_094_rc2():
-    assert __version__ == "0.9.4-rc2"
+def test_version_is_095_rc1():
+    assert __version__ == "0.9.5-rc1"
 
 
 async def test_no_pre_exit_skeptic_on_long_run(tmp_path, monkeypatch):

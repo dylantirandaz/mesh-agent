@@ -47,7 +47,7 @@ async def test_v093_rc1_revert_after_cycle1_triggers_cycle2_delta_recheck(tmp_pa
     monkeypatch.delenv("MESH_BLIND_VERIFY", raising=False)
     monkeypatch.setenv("MESH_BLIND_MAX_CYCLES", "2")
 
-    assert __version__ == "0.9.4-rc2"
+    assert __version__ == "0.9.5-rc1"
     target = tmp_path / "handler.py"
     target.write_text("def ok():\n    return 1\n", encoding="utf-8")
 
@@ -75,12 +75,24 @@ async def test_v093_rc1_revert_after_cycle1_triggers_cycle2_delta_recheck(tmp_pa
         async def complete(self, history, *, tool_choice=None):
             self.parent_turn += 1
             if self.parent_turn == 1:
-                return _reply(None, [{"id": "e1", "name": "edit", "arguments": {"path": str(target), "old_text": "return 1", "new_text": "return 2"}}])
+                return _reply(
+                    None,
+                    [
+                        {"id": "e1", "name": "edit", "arguments": {"path": str(target), "old_text": "return 1", "new_text": "return 2"}},
+                        {"id": "b1", "name": "bash", "arguments": {"command": "echo ok"}},
+                    ],
+                )
             if self.parent_turn == 2:
                 return _reply("candidate done")
             if self.parent_turn == 3:
                 # Parent reverts using edit(revert=True) after Cycle 1 findings -> must trigger Cycle-2 bv1_c2!
-                return _reply(None, [{"id": "rev1", "name": "edit", "arguments": {"path": str(target), "revert": True}}])
+                return _reply(
+                    None,
+                    [
+                        {"id": "rev1", "name": "edit", "arguments": {"path": str(target), "revert": True}},
+                        {"id": "b2", "name": "bash", "arguments": {"command": "echo ok"}},
+                    ],
+                )
             return _reply("reverted and done")
 
     agent = MeshAgent(llm=RevertCycle2LLM(), emit=lambda _: None, session_dir=tmp_path / "sessions")

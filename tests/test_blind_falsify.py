@@ -408,7 +408,10 @@ async def test_blind_falsify_findings_reenter_parent_hot_cache_guards_empty_asst
                 if self.parent_turns == 1:
                     return _reply(
                         None,
-                        [{"id": "e1", "name": "edit", "arguments": {"path": str(app_py), "old_text": "allow = True", "new_text": "allow = False"}}],
+                        [
+                            {"id": "e1", "name": "edit", "arguments": {"path": str(app_py), "old_text": "allow = True", "new_text": "allow = False"}},
+                            {"id": "b1", "name": "bash", "arguments": {"command": "echo ok"}},
+                        ],
                         input_tok=500,
                     )
                 return _reply(None, [{"id": f"r{self.parent_turns}", "name": "read", "arguments": {"path": str(app_py)}}], input_tok=500)
@@ -473,12 +476,19 @@ async def test_blind_falsify_shard_errors_never_injected_as_fake_findings_or_std
         async def complete(self, history):
             self.parent_turns += 1
             if self.parent_turns == 1:
-                return _reply(None, [{"id": "w1", "name": "write", "arguments": {"path": str(f), "content": "y\n"}}], cost=0.002)
+                return _reply(
+                    None,
+                    [
+                        {"id": "w1", "name": "write", "arguments": {"path": str(f), "content": "y\n"}},
+                        {"id": "b1", "name": "bash", "arguments": {"command": "echo ok"}},
+                    ],
+                    cost=0.002,
+                )
             return _reply("Done.", cost=0.003)
 
     events = []
     llm = FailingShardsLLM()
-    agent = MeshAgent(llm=llm, emit=events.append, session_dir=tmp_path / "sessions")
+    agent = MeshAgent(llm=llm, emit=events.append, session_dir=tmp_path / "sessions", blind_verify=True)
     assert await agent.run("update a.txt", asyncio.Event()) is True
 
     # Shard errors never injected as fake findings -> 0 extra parent turns, 0 stdout error, 0 costless messages.
@@ -683,7 +693,9 @@ async def test_blind_shard_wrapup_uses_blind_prompt_and_clean_exit_with_zero_ext
                     if self.n == 1:
                         shard_sys_prompts.append(history[0]["text"])
                     if tool_choice == "none":
-                        wrapup_prompts.append(history[-1]["text"])
+                        last = history[-1]
+                        note = last["results"][-1]["content"] if last.get("role") == "tool_results" else last.get("text", "")
+                        wrapup_prompts.append(note)
                         return _reply("Checked svc.py thoroughly.\nVerdict: NO_REPRODUCIBLE_GAP", cost=0.001)
                     return _reply(None, [{"id": f"r{self.n}", "name": "read", "arguments": {"path": str(f)}}], cost=0.001)
 
@@ -701,7 +713,7 @@ async def test_blind_shard_wrapup_uses_blind_prompt_and_clean_exit_with_zero_ext
     # Blind shards hit max_turns=2 -> got BLIND_WRAPUP_PROMPT -> returned NO_REPRODUCIBLE_GAP -> 0 extra parent turns!
     assert llm.parent_turns == 2
     assert len(shard_sys_prompts) == 2 and all(BLIND_CLEAN_TOKEN in p for p in shard_sys_prompts)
-    assert wrapup_prompts == [BLIND_WRAPUP_PROMPT, BLIND_WRAPUP_PROMPT]
+    assert len(wrapup_prompts) == 2 and all(BLIND_WRAPUP_PROMPT in p for p in wrapup_prompts)
 
 
 async def test_round_robin_read_repulsion_prevents_single_host_crowd_out_and_normalizes_user_at_host(tmp_path, monkeypatch):

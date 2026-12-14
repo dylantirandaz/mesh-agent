@@ -40,6 +40,7 @@ _ANSI_RE = re.compile(
     r"|\x1b[()#%*+\-./][ -~]"
 )
 _BASH_MAX_BUFFER_BYTES = 16 * 1024 * 1024  # in-memory capture cap; excess is drained to EOF
+_BASH_OUTPUT_CAP = 12288  # parent bash ingress cap (depth-1 stays 6KB via output_cap)
 _BASH_DUP_HISTORY = 8
 _READ_LINE_CAP = 2000
 _EDIT_SNIPPET_CONTEXT = 2
@@ -49,6 +50,8 @@ _SUBAGENT_MODES = ("inspect", "worker")
 _SNAPSHOT_FILE_CAP = 64 * 1024
 _SNAPSHOT_TOTAL_CAP = 256 * 1024
 _SYNTAX_CHECK_TIMEOUT_S = 0.2
+_REMOTE_SYNTAX_MARKER = "__MESH_SYNTAX__:"
+_SLEEP_CMD_RE = re.compile(r"(?:^|[\s;|&(])sleep\s+\d", re.IGNORECASE)
 _ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 _PID1_SAFE_SIGNALS = frozenset({"0", "1", "HUP", "SIGHUP", "USR1", "SIGUSR1", "USR2", "SIGUSR2"})
 _KNOWN_SIGNAL_NAMES = frozenset(
@@ -192,12 +195,13 @@ MESH_TOOL_DEFS: list[dict[str, Any]] = [
     {
         "name": "subagent",
         "description": (
-            "Launch a fresh-context subagent (parallel calls are supported) or resume a previous one. "
-            "Use mode='worker' with a non-overlapping scope (SSH host or local directory) as the primary mode "
-            "for scoped investigation, edits, and live verification (grants bash, read, edit, write, terminal). "
-            "Use mode='inspect' (default) for read-only auditing (bash, read only). Pass resume='<id>' with a "
-            "focused follow-up prompt to continue an earlier subagent on its warm conversation history (+20 turns "
-            "from a separate resume budget)."
+            "Launch a fresh-context subagent (or resume a previous one). Calls block synchronously until "
+            "completion: batch parallel subagent calls (or subagent + bash/terminal) in ONE turn, and list "
+            "already-exhausted surfaces to skip. Use mode='worker' with a non-overlapping scope (SSH host or "
+            "local directory) as the primary mode for scoped investigation, edits, and live verification (grants "
+            "bash, read, edit, write, terminal). Use mode='inspect' (default) for read-only auditing (bash, read "
+            "only). Pass resume='<id>' with a focused follow-up prompt to continue an earlier subagent on its "
+            "warm conversation history (+20 turns from a separate resume budget)."
         ),
         "parameters": {
             "type": "object",
@@ -212,7 +216,7 @@ MESH_TOOL_DEFS: list[dict[str, Any]] = [
                 },
                 "max_turns": {
                     "type": "integer",
-                    "description": "Maximum turns for the subagent (default 20 for inspect/resume, 25 for worker; max 35).",
+                    "description": "Maximum turns for the subagent (default 15 for inspect, 25 for worker, 20 for resume; max 35).",
                 },
                 "mode": {
                     "type": "string",
@@ -237,6 +241,35 @@ SUBAGENT_WORKER_TOOL_DEFS: list[dict[str, Any]] = [t for t in MESH_TOOL_DEFS if 
 
 def _strip_ansi(text: str) -> str:
     return _ANSI_RE.sub("", text) if "\x1b" in text else text
+
+
+def _purify_bash_output(text: str) -> str:
+    """Strip ANSI escapes, resolve carriage-return overwrites, and fold >=4 identical consecutive lines."""
+    if not text:
+        return ""
+    clean = _strip_ansi(text).replace("\r\n", "\n")
+    resolved: list[str] = []
+    for line in clean.split("\n"):
+        if "\r" in line:
+            parts = [p for p in line.split("\r") if p]
+            resolved.append(parts[-1] if parts else "")
+        else:
+            resolved.append(line)
+    out: list[str] = []
+    n = len(resolved)
+    i = 0
+    while i < n:
+        j = i + 1
+        while j < n and resolved[j] == resolved[i]:
+            j += 1
+        run_len = j - i
+        if run_len >= 4:
+            out.append(resolved[i])
+            out.append(f"[repeated {run_len} times]")
+        else:
+            out.extend(resolved[i:j])
+        i = j
+    return "\n".join(out)
 
 
 def _safe_session_name(session: str) -> str:
@@ -1236,6 +1269,9 @@ class ToolExecutor:
         self._modified_paths: dict[tuple[str, str], None] = {}
         self._touched_hosts: dict[str, None] = {}
         self._bash_commands = 0
+        self._mod_epoch = 0
+        self._in_context_reads: dict[tuple[Path, int, int], tuple[bytes, int]] = {}
+        self._current_turn = 0
         self._orig_snapshots: dict[tuple[str, str], bytes | None] = {}
         self._latest_snapshots: dict[tuple[str, str], bytes | None] = {}
         self._latest_digests: dict[tuple[str, str], bytes] = {}
@@ -1356,6 +1392,18 @@ class ToolExecutor:
             store[key] = None
         setattr(self, total_attr, total)
 
+    def set_turn(self, turn: int) -> None:
+        self._current_turn = max(0, int(turn))
+
+    def clear_in_context_reads(self) -> None:
+        with self._track_lock:
+            self._in_context_reads.clear()
+
+    def _invalidate_in_context_read(self, source: Path) -> None:
+        with self._track_lock:
+            for key in [k for k in self._in_context_reads if k[0] == source]:
+                self._in_context_reads.pop(key, None)
+
     def _record_modification(
         self,
         host: str | None,
@@ -1373,6 +1421,7 @@ class ToolExecutor:
             return
         key = self._telemetry_key(norm_host, path)
         with self._track_lock:
+            self._mod_epoch += 1
             self._modified_paths.pop(key, None)
             self._modified_paths[key] = None
             self._store_snapshot_locked(self._orig_snapshots, "_orig_snapshot_bytes", key, orig_bytes, overwrite=False)
@@ -1424,6 +1473,12 @@ class ToolExecutor:
                     changed = (not already_mod) or (prev_digest != new_digest)
                 else:
                     changed = (not already_mod) or (new_latest is None) or (prev_latest != new_latest)
+                if changed:
+                    self._mod_epoch += 1
+                    if not key[0]:
+                        local_src = Path(key[1])
+                        for rk in [k for k in self._in_context_reads if k[0] == local_src]:
+                            self._in_context_reads.pop(rk, None)
                 self._modified_paths.pop(key, None)
                 self._modified_paths[key] = None
                 if key in origs:
@@ -1504,21 +1559,57 @@ class ToolExecutor:
             if term.closed and self._terminals.get(term.name) is term:
                 del self._terminals[term.name]
 
-    def spill_if_needed(self, text: str, tag: str) -> str:
+    def spill_if_needed(self, text: str, tag: str, *, head_ratio: float = 0.5, cap: int | None = None) -> str:
+        limit = self.output_cap if cap is None else max(4096, min(self.output_cap, int(cap)))
         raw = text.encode("utf-8", errors="replace")
-        if len(raw) <= self.output_cap:
+        if len(raw) <= limit:
             return text
         spill_file = self.out_dir / f"{tag}.log"
         spill_file.write_bytes(raw)
         lines = text.count("\n") + 1
-        half = max(1500, (self.output_cap - 512) // 2)
-        head = raw[:half].decode("utf-8", errors="replace")
-        tail = raw[-half:].decode("utf-8", errors="replace")
+        ratio = max(0.2, min(0.8, float(head_ratio)))
+        avail = max(3000, limit - 512)
+        head_bytes = max(1000, int(avail * ratio))
+        tail_bytes = max(1000, avail - head_bytes)
+        head = raw[:head_bytes].decode("utf-8", errors="replace")
+        tail = raw[-tail_bytes:].decode("utf-8", errors="replace")
+        nl_h = head.rfind("\n")
+        if nl_h > len(head) * 3 // 4:
+            head = head[:nl_h]
+        nl_t = tail.find("\n")
+        if 0 <= nl_t < len(tail) // 4:
+            tail = tail[nl_t + 1 :]
         return f"{head}\n\n... [spilled {len(raw)} bytes / {lines} lines to {spill_file}] ...\n\n{tail}"
 
     @staticmethod
-    def _write_remote(path_str: str, data: bytes, target: str) -> str | None:
+    def _write_remote(
+        path_str: str,
+        data: bytes,
+        target: str,
+        *,
+        check_syntax: bool = True,
+    ) -> tuple[str | None, str | None]:
         b64 = base64.b64encode(data).decode("ascii")
+        ext = Path(path_str).suffix.lower()
+        remote_cmd_map = {
+            ".sh": ("bash", "-n"),
+            ".php": ("php", "-l"),
+            ".rb": ("ruby", "-c"),
+            ".js": ("node", "--check"),
+            ".mjs": ("node", "--check"),
+            ".cjs": ("node", "--check"),
+        }
+        syntax_block = ""
+        if check_syntax and ext in remote_cmd_map:
+            prog, flag = remote_cmd_map[ext]
+            syntax_block = (
+                f'if command -v {prog} >/dev/null 2>&1; then\n'
+                '  case "$p" in -*) _cp="./$p";; *) _cp="$p";; esac\n'
+                '  _to=""; timeout 2 true >/dev/null 2>&1 && _to="timeout 2"\n'
+                f'  _sc=$($_to {prog} {flag} "$_cp" 2>&1) || printf \'{_REMOTE_SYNTAX_MARKER}%s\\n\' "$_sc"\n'
+                'fi\n'
+                'exit 0\n'
+            )
         script = (
             f"p={shlex.quote(path_str)}\n"
             'if [ -L "$p" ]; then p=$(readlink -f "$p" 2>/dev/null || echo "$p"); fi\n'
@@ -1540,16 +1631,26 @@ class ToolExecutor:
             'if [ -e "$p" ]; then\n'
             '  chmod --reference="$p" "$tmp" 2>/dev/null || true\n'
             '  chown --reference="$p" "$tmp" 2>/dev/null || true\n'
-            'fi\n'
-            'mv -f "$tmp" "$p"\n'
+            "fi\n"
+            'mv -f "$tmp" "$p" || exit 1\n'
+            + syntax_block
         )
         rc, raw_out, err = _ssh_run(target, script, timeout_s=25.0)
         if rc != 0:
             out = raw_out.decode("utf-8", errors="replace").strip()
             err = err.strip()
             detail = f"{out}\n{err}".strip() if (out and err) else (out or err)
-            return detail or f"remote write failed (rc={rc})"
-        return None
+            return (detail or f"remote write failed (rc={rc})"), None
+        hint: str | None = None
+        if check_syntax and ext in remote_cmd_map and raw_out:
+            out_txt = raw_out.decode("utf-8", errors="replace")
+            marker_pos = out_txt.find(_REMOTE_SYNTAX_MARKER)
+            if marker_pos >= 0:
+                payload = out_txt[marker_pos + len(_REMOTE_SYNTAX_MARKER) :]
+                first = next((ln.strip() for ln in payload.splitlines() if ln.strip()), "")
+                if first:
+                    hint = f"[syntax warning ({ext}): {first[:180]}]"
+        return None, hint
 
     def _record_bash_result(self, command: str, rc: int, out_digest: str) -> int:
         """Track consecutive identical outputs per normalized command in a bounded LRU ring."""
@@ -1564,6 +1665,7 @@ class ToolExecutor:
     def _format_bash_output(
         self,
         *,
+        command: str = "",
         dup_key: str,
         raw_bytes: bytes,
         raw_text: str,
@@ -1575,7 +1677,7 @@ class ToolExecutor:
         dropped_bytes: int = 0,
         held_open: bool = False,
     ) -> tuple[str, bool]:
-        text = raw_text
+        text = _purify_bash_output(raw_text)
         if dropped_bytes > 0:
             text = f"{text}\n[output exceeded {_BASH_MAX_BUFFER_BYTES} bytes; {dropped_bytes} trailing bytes dropped]".strip()
         if held_open:
@@ -1595,17 +1697,29 @@ class ToolExecutor:
         notes: list[str] = []
         if not timed_out and elapsed >= 5.0:
             notes.append(f"[elapsed {elapsed:.1f}s]")
-        if not timed_out and rc == 0 and elapsed >= 15.0 and not raw_text.strip():
+        has_sleep = bool(command and _SLEEP_CMD_RE.search(command))
+        if not timed_out and elapsed >= 45.0:
+            notes.append(
+                f"[note: command blocked foreground for {elapsed:.1f}s; background long polls/scans "
+                "(>file 2>&1 &) or use `terminal` so you can pursue other work in parallel]"
+            )
+        elif not timed_out and rc == 0 and elapsed >= 15.0 and not raw_text.strip():
             notes.append(
                 "[note: command exited 0 with no output; avoid passive waiting when active inspection, "
                 "testing, or next steps remain]"
+            )
+        elif not timed_out and elapsed >= 15.0 and has_sleep:
+            notes.append(
+                f"[note: command blocked foreground for {elapsed:.1f}s with sleep; background long polls/scans "
+                "(>file 2>&1 &) or use `terminal` instead of blocking]"
             )
         if dup_count >= 2:
             notes.append(
                 "[note: identical command returned identical output again; change approach or move to "
                 "the next step unless waiting on a state change]"
             )
-        out = self.spill_if_needed(text, tag)
+        head_ratio = 0.35 if (rc != 0 or timed_out) else 0.5
+        out = self.spill_if_needed(text, tag, head_ratio=head_ratio, cap=_BASH_OUTPUT_CAP)
         if notes:
             out = f"{out}\n" + "\n".join(notes)
         return out, timed_out
@@ -1657,6 +1771,7 @@ class ToolExecutor:
                 raw_text = f"{out_str}{sep}{err_str}" if err_str else out_str
                 raw_bytes = raw_text.encode("utf-8", errors="replace")
             return self._format_bash_output(
+                command=command,
                 dup_key=f"{_normalize_scope_host(target)}\0{command.strip()}",
                 raw_bytes=raw_bytes,
                 raw_text=raw_text,
@@ -1729,6 +1844,7 @@ class ToolExecutor:
         raw_text = raw_bytes.decode("utf-8", errors="replace") if raw_bytes else ""
         rc = -1 if timed_out else (proc.returncode or 0)
         return self._format_bash_output(
+            command=command,
             dup_key=command,
             raw_bytes=raw_bytes,
             raw_text=raw_text,
@@ -1853,7 +1969,9 @@ class ToolExecutor:
         )
         message = f"Reverted {path_str} to original snapshot ({len(orig)} bytes)."
         msg = self._local.replace(Path(path_str), orig, cur, source=source, message=message)
+        self._invalidate_in_context_read(source)
         with self._track_lock:
+            self._mod_epoch += 1
             self._store_snapshot_locked(self._latest_snapshots, "_latest_snapshot_bytes", key, orig, overwrite=True)
             self._latest_digests[key] = hashlib.sha256(orig).digest()
             if self._checkpoint_active:
@@ -1881,11 +1999,12 @@ class ToolExecutor:
                 f"revert error ({label}): original snapshot unavailable "
                 "(file exceeded snapshot cap or was a remote full-file write)"
             ), True
-        err_msg = self._write_remote(path_str, orig, target)
+        err_msg, _ = self._write_remote(path_str, orig, target, check_syntax=False)
         if err_msg:
             return f"revert error ({label}): {err_msg}", True
         self._record_host(target)
         with self._track_lock:
+            self._mod_epoch += 1
             self._store_snapshot_locked(self._latest_snapshots, "_latest_snapshot_bytes", key, orig, overwrite=True)
             self._latest_digests[key] = hashlib.sha256(orig).digest()
             if self._checkpoint_active:
@@ -2028,6 +2147,7 @@ class ToolExecutor:
         )
         msg = self._local.replace(path, data, raw, source=source, message=result)
         if msg.startswith(result):
+            self._invalidate_in_context_read(source)
             self._record_modification(None, path_str, raw, data)
             syntax_hint = self._check_syntax_hint(path_str, updated_raw, None)
             if syntax_hint:
@@ -2107,7 +2227,7 @@ class ToolExecutor:
             updated = updated[:idx] + new_text + updated[old_end:]
 
         out_bytes = updated.encode("utf-8")
-        err_msg = self._write_remote(path_str, out_bytes, target)
+        err_msg, remote_hint = self._write_remote(path_str, out_bytes, target)
         if err_msg:
             return f"edit error ({label}): {err_msg}", True
         self._record_modification(target, path_str, raw, out_bytes)
@@ -2117,7 +2237,7 @@ class ToolExecutor:
             spans = [(s - updated_display.count("\r\n", 0, s), e - updated_display.count("\r\n", 0, e)) for s, e in spans]
             updated_display = updated_display.replace("\r\n", "\n").replace("\r", "\n")
         msg = self._edit_result(label, updated_display, spans, len(hunks), len(out_bytes))
-        syntax_hint = self._check_syntax_hint(path_str, updated, target)
+        syntax_hint = self._check_syntax_hint(path_str, updated, target) or remote_hint
         return (f"{msg}\n{syntax_hint}" if syntax_hint else msg), False
 
     def _edit_result(
@@ -2160,18 +2280,19 @@ class ToolExecutor:
             message = f"Wrote {path_str} atomically ({len(out_bytes)} bytes, {count} lines)."
             msg = self._local.replace(Path(path_str), out_bytes, None, source=resolved, message=message)
             if msg.startswith(message):
+                self._invalidate_in_context_read(resolved)
                 self._record_modification(None, path_str, orig_raw, out_bytes)
                 syntax_hint = self._check_syntax_hint(path_str, content, None)
                 if syntax_hint:
                     msg = f"{msg}\n{syntax_hint}"
             return msg, False
         label = f"{target}:{path_str}"
-        err_msg = self._write_remote(path_str, out_bytes, target)
+        err_msg, remote_hint = self._write_remote(path_str, out_bytes, target)
         if err_msg:
             return f"write error ({label}): {err_msg}", True
         self._record_modification(target, path_str, None, out_bytes)
         msg = f"Wrote {label} atomically ({len(out_bytes)} bytes, {content.count(chr(10)) + 1} lines)."
-        syntax_hint = self._check_syntax_hint(path_str, content, target)
+        syntax_hint = self._check_syntax_hint(path_str, content, target) or remote_hint
         return (f"{msg}\n{syntax_hint}" if syntax_hint else msg), False
 
     @staticmethod
@@ -2419,12 +2540,34 @@ class ToolExecutor:
                     offset = self._parse_int(args.get("offset"), 1, "offset")
                     limit = self._parse_int(args.get("limit"), 200, "limit")
                     if host is None:
+                        off = max(1, offset or 1)
+                        lim = max(1, min(500, limit or 200))
+                        spilled = [False]
+
+                        def _render_read(text: str) -> str:
+                            rendered = self.spill_if_needed(text, tag)
+                            spilled[0] = rendered is not text
+                            return rendered
+
                         out, is_err = await self._local.call(
-                            self._local.read_window, path_str, max(1, offset or 1), max(1, min(500, limit or 200)),
-                            _READ_LINE_CAP, lambda result: self.spill_if_needed(result, tag), planned=planned,
+                            self._local.read_window, path_str, off, lim,
+                            _READ_LINE_CAP, _render_read, planned=planned,
                         )
                         if not is_err:
                             self._record_read(None, path_str)
+                            resolved = planned or Path(path_str).resolve()
+                            rev = self._local._seen.get(resolved)
+                            cur_digest = rev.digest if rev is not None else None
+                            if self._current_turn > 0 and cur_digest is not None and not spilled[0]:
+                                dedup_key = (resolved, off, lim)
+                                with self._track_lock:
+                                    prev = self._in_context_reads.get(dedup_key)
+                                    if prev is not None and prev[0] == cur_digest:
+                                        return (
+                                            f"[{path_str}: lines {off}-{off + lim - 1} unchanged since turn {prev[1]}; "
+                                            "still in context]"
+                                        ), False
+                                    self._in_context_reads[dedup_key] = (cur_digest, self._current_turn)
                         return out, is_err
                     return await asyncio.to_thread(self._exec_read_sync, path_str, offset, limit, host, tag)
                 if name == "edit":

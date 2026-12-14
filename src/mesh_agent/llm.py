@@ -364,7 +364,10 @@ class ProxyLLM:
     async def complete_summary(self, history: list[dict[str, Any]]) -> dict[str, Any]:
         """Run a fast, tool-disabled compaction summary without mutating shared LLM state."""
         summary_effort = self.effort if self.effort in (None, "off", "minimal", "low") else "low"
-        return await self.complete(history, tool_choice="none", effort=summary_effort)
+        # OpenRouter chat-completions backends strip the tool schema at token 0 when tool_choice="none"
+        # is sent, busting the KV prefix cache; COMPACT_PROMPT forbids tool calls and _summarize ignores them.
+        tc = None if self.provider == "openrouter" else "none"
+        return await self.complete(history, tool_choice=tc, effort=summary_effort)
 
     async def _complete_openrouter(
         self,

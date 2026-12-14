@@ -61,7 +61,7 @@ async def amain(argv: list[str] | None = None) -> int:
         for t in MESH_TOOL_DEFS:
             if t["name"] == "subagent":
                 props = {k: v for k, v in t["parameters"]["properties"].items() if k != "resume"}
-                desc = t["description"].split(" Pass resume=")[0]
+                desc = t["description"].replace(" (or resume a previous one)", "").split(" Pass resume=")[0]
                 tools.append({**t, "description": desc, "parameters": {**t["parameters"], "properties": props}})
             else:
                 tools.append(t)

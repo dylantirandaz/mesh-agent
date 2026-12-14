@@ -42,7 +42,7 @@ async def test_v092_rc1_workers_roll_up_diffs_and_reads_into_6plus2_blind_falsif
     monkeypatch.delenv("MESH_BLIND_VERIFY", raising=False)
     monkeypatch.delenv("MESH_SUBAGENT_OUTPUT_CAP", raising=False)
 
-    assert __version__ == "0.9.4-rc2"
+    assert __version__ == "0.9.5-rc1"
 
     svc_a = tmp_path / "svc_a"
     svc_b = tmp_path / "svc_b"
@@ -135,14 +135,17 @@ async def test_v092_rc1_workers_roll_up_diffs_and_reads_into_6plus2_blind_falsif
                 assert "uppercase" in history[-1]["text"]
                 return _reply(
                     None,
-                    [{"id": "fix_a", "name": "edit", "arguments": {"path": str(app_a), "old_text": "return x != 'bad'", "new_text": "return x.lower() != 'bad'"}}],
+                    [
+                        {"id": "fix_a", "name": "edit", "arguments": {"path": str(app_a), "old_text": "return x != 'bad'", "new_text": "return x.lower() != 'bad'"}},
+                        {"id": "chk_a", "name": "bash", "arguments": {"command": "echo ok"}},
+                    ],
                     cost=0.003,
                 )
             return _reply("Fixed uppercase bypass and verified.", cost=0.002)
 
     events = []
     agent = MeshAgent(llm=UnifiedABLLM(), emit=events.append, session_dir=tmp_path / "sessions")
-    assert agent.subagent_output_cap == 8192
+    assert agent.subagent_output_cap == 6144
     assert await agent.run("Harden svc_a and svc_b", asyncio.Event()) is True
 
     # Cycle 1 ran bv1 + bv2, and post-fix edit triggered Cycle 2 bv1_c2 (clean -> 0 extra parent turns); zero excuse prose leaked!
