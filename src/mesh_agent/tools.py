@@ -197,11 +197,13 @@ MESH_TOOL_DEFS: list[dict[str, Any]] = [
         "description": (
             "Launch a fresh-context subagent (or resume a previous one). Calls block synchronously until "
             "completion: batch parallel subagent calls (or subagent + bash/terminal) in ONE turn, and list "
-            "already-exhausted surfaces to skip. Use mode='worker' with a non-overlapping scope (SSH host or "
-            "local directory) as the primary mode for scoped investigation, edits, and live verification (grants "
-            "bash, read, edit, write, terminal). Use mode='inspect' (default) for read-only auditing (bash, read "
-            "only). Pass resume='<id>' with a focused follow-up prompt to continue an earlier subagent on its "
-            "warm conversation history (+20 turns from a separate resume budget)."
+            "already-exhausted surfaces to skip. Use mode='inspect' (default, read-only bash/read, 25 turns) "
+            "as the primary Wave-1 parallel discovery mode across independent hosts or subsystems so the parent "
+            "can synthesize cross-host clues centrally. Use mode='worker' with a non-overlapping scope (SSH host "
+            "or local directory; grants bash, read, edit, write, terminal; 35 turns) only for targeted multi-file "
+            "implementation on an independent subsystem. Pass resume='<id>' with a focused follow-up prompt to "
+            "continue an earlier subagent on its warm conversation history (+20 turns, up to 2 resumes per id "
+            "from a separate resume budget)."
         ),
         "parameters": {
             "type": "object",
@@ -216,12 +218,12 @@ MESH_TOOL_DEFS: list[dict[str, Any]] = [
                 },
                 "max_turns": {
                     "type": "integer",
-                    "description": "Maximum turns for the subagent (default 15 for inspect, 25 for worker, 20 for resume; max 35).",
+                    "description": "Maximum turns for the subagent (default 25 for inspect, 35 for worker, 20 for resume; max 35).",
                 },
                 "mode": {
                     "type": "string",
                     "enum": list(_SUBAGENT_MODES),
-                    "description": "Execution mode: 'worker' (scope-fenced read/write/verify) or 'inspect' (default, read-only).",
+                    "description": "Execution mode: 'inspect' (default, read-only Wave-1 discovery) or 'worker' (scope-fenced multi-file edits/verify).",
                 },
                 "scope": {
                     "type": "string",

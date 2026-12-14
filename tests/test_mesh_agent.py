@@ -1300,7 +1300,7 @@ def test_default_compact_threshold_provider_default(provider, model, expected):
         ("tinker", "high", lambda b: b.get("tools") == [] and "tool_choice" not in b and b.get("output_config") == {"effort": "low"}),
         ("google", "high", lambda b: b.get("toolConfig") == {"functionCallingConfig": {"mode": "NONE"}} and b["generationConfig"]["thinkingConfig"]["thinkingLevel"] == "LOW"),
         ("google", "off", lambda b: b.get("toolConfig") == {"functionCallingConfig": {"mode": "NONE"}} and b["generationConfig"]["thinkingConfig"] == {"thinkingBudget": 0}),
-        ("openrouter", "high", lambda b: "tool_choice" not in b and b.get("reasoning") == {"effort": "low"} and len(b["tools"]) > 0),
+        ("openrouter", "high", lambda b: "tool_choice" not in b and b.get("reasoning") == {"effort": "high"} and len(b["tools"]) > 0),
         ("openrouter", "off", lambda b: "tool_choice" not in b and b.get("reasoning") == {"enabled": False}),
     ],
 )
@@ -2046,8 +2046,8 @@ def test_parent_cancel_propagates_to_forked_subagent_llms():
 # ----- v0.9.0-rc1 tests ---------------------------------------------------------------------
 
 
-def test_version_is_095_rc2():
-    assert __version__ == "0.9.5-rc2"
+def test_version_is_096_rc1():
+    assert __version__ == "0.9.6-rc1"
 
 
 async def test_no_pre_exit_skeptic_on_long_run(tmp_path, monkeypatch):

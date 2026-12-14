@@ -160,7 +160,7 @@ async def test_rc3_subagent_countdown_hints_and_graceful_wrapup_ignores_tool_cal
 async def test_rc3_subagent_output_cap_env_and_cli_config(tmp_path, monkeypatch):
     monkeypatch.delenv("MESH_SUBAGENT_OUTPUT_CAP", raising=False)
     a_def = MeshAgent(llm=object(), emit=lambda _: None, session_dir=tmp_path / "s0")
-    assert a_def.subagent_output_cap == 6144
+    assert a_def.subagent_output_cap == 8192
 
     monkeypatch.setenv("MESH_SUBAGENT_OUTPUT_CAP", "16384")
     a_env = MeshAgent(llm=object(), emit=lambda _: None, session_dir=tmp_path / "s1")

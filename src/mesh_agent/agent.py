@@ -42,12 +42,12 @@ _SPILLED_RE = re.compile(r"\.\.\. \[spilled \d+ bytes / \d+ lines to ([^\]]+)\] 
 SUBAGENT_MAX_CONCURRENCY = 6
 SUBAGENT_MAX_CALLS_PER_RUN = 8
 SUBAGENT_DEFAULT_MAX_RESUMES = 4
-SUBAGENT_MAX_RESUMES_PER_WORKER = 1
+SUBAGENT_MAX_RESUMES_PER_WORKER = 2
 SUBAGENT_RESUME_TURNS = 20
-SUBAGENT_DEFAULT_MAX_TURNS = 15
-SUBAGENT_WORKER_DEFAULT_MAX_TURNS = 25
-SUBAGENT_DEFAULT_OUTPUT_CAP = 6144
-SUBAGENT_RETURN_CAP = 4096
+SUBAGENT_DEFAULT_MAX_TURNS = 25
+SUBAGENT_WORKER_DEFAULT_MAX_TURNS = 35
+SUBAGENT_DEFAULT_OUTPUT_CAP = 8192
+SUBAGENT_RETURN_CAP = 8192
 SUBAGENT_MAX_TURNS_CAP = 35
 SUBAGENT_TASK_CONTEXT_CHARS = 12_000
 SUBAGENT_SALVAGE_CHARS = 4000
@@ -700,34 +700,35 @@ class MeshAgent:
                     "Use `bash(host=...)`, `read(host=...)`, `edit(host=...)`, and `write(host=...)` directly for "
                     "remote targets instead of nested `ssh` quoting, and batch independent read/check tool calls "
                     "in parallel per turn. "
-                    "Only modify target files and services within your assigned scope; put standalone zero-argument "
-                    "verification scripts (exiting 0 on pass) under `$MESH_OUT_DIR/oracles/` (or temporary scratch "
-                    "files under `$TMPDIR`). "
+                    "Only modify target files and services within your assigned scope; save at most one concise "
+                    "standalone zero-argument verification script (exiting 0 on pass) under `$MESH_OUT_DIR/oracles/` "
+                    "(or temporary scratch files under `$TMPDIR`), and never waste turns writing multi-KB markdown "
+                    "audit reports or redundant scripts. "
                     "Step 1 (first 1-3 turns): run fast integrity/manifest, config, permissions, and custom "
                     "helper/wrapper checks across your scope. "
                     "Step 2: after finishing that quick surface pass, audit unmodified application code "
                     "(auth/session, access control, input handling, external helper/subprocess invocations, and "
                     "sibling endpoints/callers) rather than rabbit-holing on one stock module before Step 1 completes. "
                     "Verify every fix across sibling callers/routes AND confirm existing legitimate accounts and "
-                    "cross-service authentication still work end-to-end (saving standalone zero-argument verification "
-                    "scripts exiting 0 on pass under `$MESH_OUT_DIR/oracles/`), and never run passive `sleep` "
+                    "cross-service authentication still work end-to-end, and never run passive `sleep` "
                     "monitoring loops inside a worker. "
                     f"{pid1_rule} "
                     "When finished, reply without a tool call with concise evidence bullets (<= 35 lines): "
-                    "modified files, inspected handlers, live verification results, and any unchecked areas.\n"
+                    "modified files, inspected handlers, cross-host clues, live verification results, and any unchecked areas.\n"
                     f"Tool outputs over {self.output_cap} bytes are saved under {self.out_dir}; inspect them with `read`."
                 )
             return (
                 "You are a read-only investigator and auditor subagent. You only have `bash` and `read`. "
-                "Use `bash(host=...)` and `read(host=...)` directly for remote targets instead of nested `ssh` quoting. "
-                "Do not modify files, restart services, or alter system state; inspect only. "
-                "Read actual source handlers, extensions, auth/data-exposure paths, configs, and unexpected "
-                "file or integrity anomalies rather than stopping at directory listings or summaries. Batch "
-                "independent read-only checks in parallel per turn and look actively for missed issues, edge cases, "
-                "bypass paths, or broken workflows. Keep working until your question is thoroughly answered, "
-                "then reply without a tool call with concise evidence bullets (<= 35 lines) citing exact file "
-                "paths, line numbers, endpoints, and observed outputs, plus what you verified versus could "
-                "not check.\n"
+                "Use `bash(host=...)` and `read(host=...)` directly for remote targets instead of nested `ssh` quoting, "
+                "and batch independent read-only checks in parallel per turn. "
+                "Do not modify files, restart services, write markdown audit files/oracle scripts, or alter system state; inspect only. "
+                "Step 1 (first 1-3 turns): run fast integrity/manifest, config, permissions, and custom helper/wrapper checks across your target. "
+                "Step 2: read actual source handlers and unmodified application code (auth/session, access control, input handling, data-exposure paths, "
+                "external helper/subprocess invocations, and sibling endpoints/callers) rather than stopping at directory listings or diff summaries. "
+                "Record any cross-host or cross-service references so the parent can correlate them across scopes. "
+                "Keep working until your question is thoroughly answered, then reply without a tool call with concise "
+                "structured evidence bullets citing exact `file:line`, endpoints, observed outputs, cross-host clues, "
+                "and what remains unexamined.\n"
                 f"Tool outputs over {self.output_cap} bytes are saved under {self.out_dir}; inspect them with `read`."
             )
         parent_budget = self._parent_subagent_budget()
@@ -739,26 +740,34 @@ class MeshAgent:
         )
         subagent_tool_line = (
             "- `subagent`: launch a fresh-context subagent (calls block synchronously until completion, so "
-            "batch parallel calls in ONE turn; `mode=\"worker\"` with `bash`, `read`, `edit`, `write`, and "
-            "`terminal` fenced to a non-overlapping `scope` host or directory, or read-only `mode=\"inspect\"` "
-            "with `bash` and `read` only)"
+            "batch parallel calls in ONE turn; read-only `mode=\"inspect\"` with `bash` and `read` for "
+            "primary Wave-1 parallel discovery, or `mode=\"worker\"` with `bash`, `read`, `edit`, `write`, "
+            "and `terminal` fenced to a non-overlapping `scope` for targeted multi-file implementation)"
             f"{resume_tool_clause}"
             if parent_budget > 0
             else ""
         )
         resume_disc_clause = (
-            " When a subagent returns `status=TURN_CAP_REACHED` with concrete unfinished patches or unresolved "
-            "findings and meaningful time remains, prefer `subagent(resume=\"<id>\", prompt=\"...\")` with a "
-            "sharper next hypothesis before concluding."
+            " After Wave-1 synthesis and initial fixes, if meaningful time remains and any scope returned "
+            "`status=TURN_CAP_REACHED` or looked diff-clean with no issues found, use "
+            "`subagent(resume=\"<id>\", prompt=\"...\")` passing cross-host clues and a specific unmodified "
+            "app-logic hypothesis (auth/session, password-reset, query/input handling, access control, or "
+            "sibling routes) rather than exiting early with unused time."
             if self.max_resumes > 0
             else ""
         )
         subagent_discipline_line = (
-            "- For multi-host, multi-service, or multi-module tasks requiring investigation, edits, and "
-            "verification, when multiple independent subsystems or hosts fit within your subagent budget, "
-            "dispatch dedicated `mode=\"worker\"` subagents across all of them (one per non-overlapping `scope`) "
-            "as the primary mode rather than leaving slots unused and doing shallow leftover checks in the parent; "
-            f"use `mode=\"inspect\"` only when you need read-only auditing.{resume_disc_clause}\n"
+            "- For multi-host, multi-service, or multi-module audits/remediation, use parallel read-only "
+            "`mode=\"inspect\"` scouts in Wave 1 (one per independent host or subsystem within budget, batched "
+            "in ONE turn) as the primary discovery mode. Read ALL Wave-1 scout reports together, correlate "
+            "cross-host clues centrally, and apply/verify fixes from the parent via `bash(host=...)` / "
+            "`edit(host=...)` / local edits (dispatching targeted `mode=\"worker\"` only when an independent "
+            f"subsystem genuinely needs heavy multi-file implementation).{resume_disc_clause}\n"
+            "- For chained exploratory tasks where next steps depend sequentially on prior findings, stay in "
+            "the warm single-thread parent (using `terminal` for slow/interactive probes and pivoting early "
+            "across all reachable entrypoints/services rather than fixating on one exhausted surface); spawn "
+            "parallel `inspect` subagents only for genuinely orthogonal surfaces or hypotheses (batched in one "
+            "turn, never lone serial subagents that stall the parent).\n"
             if parent_budget > 0
             else ""
         )
@@ -952,8 +961,19 @@ class MeshAgent:
     async def _summarize(self, view: list[dict[str, Any]]) -> tuple[str | None, str]:
         """Ask the model for structured operational state. Never executes tools."""
         complete = getattr(self.llm, "complete_summary", None) or self.llm.complete
+        is_openrouter = str(getattr(self.llm, "provider", "") or "").strip().lower() == "openrouter"
+        if is_openrouter and view and view[-1].get("role") == "tool_results" and view[-1].get("results"):
+            # Deliver COMPACT_PROMPT as a tail note on the final tool_result (shallow copy, zero mutation of view)
+            # so OpenRouter/DeepSeek backends keep prior reasoning_details and 99% KV prefix cache hot.
+            last_item = view[-1]
+            res_list = list(last_item["results"])
+            last_res = res_list[-1]
+            res_list[-1] = {**last_res, "content": f"{last_res.get('content') or ''}\n\n[{COMPACT_PROMPT}]"}
+            summary_history = [*view[:-1], {**last_item, "results": res_list}]
+        else:
+            summary_history = [*view, {"role": "user", "text": COMPACT_PROMPT}]
         try:
-            resp = await complete([*view, {"role": "user", "text": COMPACT_PROMPT}])
+            resp = await complete(summary_history)
         except Exception as exc:
             return None, f"summary request failed: {exc}"
         if _has_real_usage(resp):
@@ -1111,15 +1131,16 @@ class MeshAgent:
         return "\n\n".join(parts)
 
     def _cap_subagent_return(self, text: str, sub_id: str, suffix: str = "") -> str:
-        """Bound parent-injected subagent return text to <= SUBAGENT_RETURN_CAP, spilling full text to out_dir."""
+        """Bound parent-injected subagent return text to <= min(output_cap, SUBAGENT_RETURN_CAP), spilling full text to out_dir."""
+        cap = min(self.output_cap, SUBAGENT_RETURN_CAP)
         raw = text.encode("utf-8", errors="replace")
-        if len(raw) <= SUBAGENT_RETURN_CAP:
+        if len(raw) <= cap:
             return text
         spill_file = self.out_dir / f"subagent_{sub_id}{suffix}.txt"
         spill_file.write_bytes(raw)
         lines = text.count("\n") + 1
         marker = f"\n\n... [spilled {len(raw)} bytes / {lines} lines to {spill_file}] ...\n\n"
-        avail = max(1024, SUBAGENT_RETURN_CAP - len(marker.encode("utf-8")))
+        avail = max(1024, cap - len(marker.encode("utf-8")))
         head_bytes = avail * 2 // 3
         tail_bytes = avail - head_bytes
         head = raw[:head_bytes].decode("utf-8", errors="replace")

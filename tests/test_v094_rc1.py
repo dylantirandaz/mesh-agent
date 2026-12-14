@@ -479,7 +479,7 @@ async def test_subagent_status_header_warm_resume_after_8of8_budget_and_task_ali
     assert t1["p1"]["is_error"] is False
     assert t1["p1"]["content"].startswith("[subagent id=s1 mode=worker status=TURN_CAP_REACHED turns=2/2 files_modified=0 commands=0]\n")
     assert t1["p2"]["is_error"] is False
-    assert t1["p2"]["content"].startswith("[subagent id=s2 mode=worker status=DONE turns=2/25 files_modified=1 commands=1]\n")
+    assert t1["p2"]["content"].startswith("[subagent id=s2 mode=worker status=DONE turns=2/35 files_modified=1 commands=1]\n")
 
     # Turn 2 results: 9th fresh hit fresh budget; warm resume of s1 succeeded with +20 turns -> turns=4/22, files_modified=1!
     t2 = llm.parent_results[1]
@@ -590,7 +590,7 @@ async def test_resume_budget_lock_safety_double_resume_scope_collision_and_cli_c
 def test_v094_prompt_upgrades_and_version(tmp_path, monkeypatch):
     monkeypatch.delenv("MESH_BLIND_FALSIFY", raising=False)
     monkeypatch.delenv("MESH_MAX_RESUMES", raising=False)
-    assert __version__ == "0.9.5-rc2"
+    assert __version__ == "0.9.6-rc1"
 
     parent_p = MeshAgent(llm=object(), emit=lambda _: None, session_dir=tmp_path / "p").system_prompt()
     worker_p = MeshAgent(
@@ -603,9 +603,9 @@ def test_v094_prompt_upgrades_and_version(tmp_path, monkeypatch):
         subagent_scope="web01",
     ).system_prompt()
 
-    # Parent surfaces bash(host=...), primary mode="worker" full fan-out, warm resume on TURN_CAP_REACHED, and PID-1 discipline.
+    # Parent surfaces bash(host=...), Wave-1 mode="inspect" primary discovery, warm resume on TURN_CAP_REACHED, and PID-1 discipline.
     assert "bash(host=...)" in parent_p
-    assert 'dispatch dedicated `mode="worker"` subagents across all of them' in parent_p
+    assert 'mode="inspect"` scouts in Wave 1' in parent_p
     assert "status=TURN_CAP_REACHED" in parent_p
     assert 'subagent(resume="<id>", prompt="...")' in parent_p
     assert "never `kill` or `pkill` PID 1" in parent_p
