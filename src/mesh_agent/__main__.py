@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import math
 from pathlib import Path
 import signal
 import sys
@@ -44,6 +45,21 @@ async def amain(argv: list[str] | None = None) -> int:
     raw_resumes = cfg.get("maxResumes")
     if raw_resumes is not None and (isinstance(raw_resumes, bool) or not isinstance(raw_resumes, int) or raw_resumes < 0):
         parser.error(f"maxResumes must be a non-negative integer, got {raw_resumes!r}")
+    raw_resumes_per_worker = cfg.get("maxResumesPerWorker")
+    if raw_resumes_per_worker is not None and (
+        isinstance(raw_resumes_per_worker, bool)
+        or not isinstance(raw_resumes_per_worker, int)
+        or raw_resumes_per_worker < 0
+    ):
+        parser.error(f"maxResumesPerWorker must be a non-negative integer, got {raw_resumes_per_worker!r}")
+    raw_time_budget = cfg.get("timeBudgetS")
+    if raw_time_budget is not None and (
+        isinstance(raw_time_budget, bool)
+        or not isinstance(raw_time_budget, (int, float))
+        or not math.isfinite(float(raw_time_budget))
+        or float(raw_time_budget) <= 0
+    ):
+        parser.error(f"timeBudgetS must be a positive number, got {raw_time_budget!r}")
     raw_sub_cap = cfg.get("subagentOutputCap")
     if raw_sub_cap is not None and (isinstance(raw_sub_cap, bool) or not isinstance(raw_sub_cap, int) or raw_sub_cap <= 0):
         parser.error(f"subagentOutputCap must be a positive integer, got {raw_sub_cap!r}")
@@ -95,6 +111,8 @@ async def amain(argv: list[str] | None = None) -> int:
         session_dir=session_dir,
         max_subagents=max_subagents,
         max_resumes=raw_resumes,
+        max_resumes_per_worker=raw_resumes_per_worker,
+        time_budget_s=float(raw_time_budget) if raw_time_budget is not None else None,
         subagent_output_cap=raw_sub_cap,
         blind_verify=raw_blind,
         blind_max_cycles=raw_cycles,

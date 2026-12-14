@@ -1,4 +1,4 @@
-"""Unit tests for Wave 2B (v0.9.3-oracle): executable oracle discipline, symmetrical -A/-D bv1, and 2-cycle post-fix re-check."""
+"""Unit tests for executable oracle discipline, symmetrical live-claim/diff verification, and 2-cycle post-fix re-check."""
 
 from __future__ import annotations
 
@@ -310,38 +310,26 @@ async def test_cycle2_guards_no_new_edits_max_cycles_1_worker_edits_and_never_lo
         async def complete(self, history):
             self.n += 1
             if self.n == 1:
-                return _reply(
-                    None,
-                    [
-                        {"id": "e1", "name": "edit", "arguments": {"path": str(a_py), "old_text": "v = 0", "new_text": "v = 1"}},
-                        {"id": "b1", "name": "bash", "arguments": {"command": "echo ok"}},
-                    ],
-                )
+                return _reply(None, [{"id": "e1", "name": "edit", "arguments": {"path": str(a_py), "old_text": "v = 0", "new_text": "v = 1"}}])
             if self.n == 2:
-                return _reply("Draft 1")
+                return _reply(None, [{"id": "b1", "name": "bash", "arguments": {"command": "echo ok"}}])
             if self.n == 3:
-                return _reply(
-                    None,
-                    [
-                        {"id": "e2", "name": "edit", "arguments": {"path": str(a_py), "old_text": "v = 1", "new_text": "v = 2"}},
-                        {"id": "b2", "name": "bash", "arguments": {"command": "echo ok"}},
-                    ],
-                )
+                return _reply("Draft 1")
             if self.n == 4:
-                return _reply("Draft 2")
+                return _reply(None, [{"id": "e2", "name": "edit", "arguments": {"path": str(a_py), "old_text": "v = 1", "new_text": "v = 2"}}])
             if self.n == 5:
-                return _reply(
-                    None,
-                    [
-                        {"id": "e3", "name": "edit", "arguments": {"path": str(a_py), "old_text": "v = 2", "new_text": "v = 3"}},
-                        {"id": "b3", "name": "bash", "arguments": {"command": "echo ok"}},
-                    ],
-                )
+                return _reply(None, [{"id": "b2", "name": "bash", "arguments": {"command": "echo ok"}}])
+            if self.n == 6:
+                return _reply("Draft 2")
+            if self.n == 7:
+                return _reply(None, [{"id": "e3", "name": "edit", "arguments": {"path": str(a_py), "old_text": "v = 2", "new_text": "v = 3"}}])
+            if self.n == 8:
+                return _reply(None, [{"id": "b3", "name": "bash", "arguments": {"command": "echo ok"}}])
             return _reply("Draft 3")
 
     llm_mc1 = EditAfterC1LLM()
     assert await MeshAgent(llm=llm_mc1, emit=lambda _: None, session_dir=tmp_path / "s2").run("task", asyncio.Event()) is True
-    assert llm_mc1.forks == 2 and llm_mc1.n == 4
+    assert llm_mc1.forks == 2 and llm_mc1.n == 6
 
     # 3. Even if Cycle 2 returns findings AND MESH_BLIND_MAX_CYCLES=99, hard clamp at 2 makes Cycle 3 impossible!
     monkeypatch.setenv("MESH_BLIND_MAX_CYCLES", "99")
@@ -350,7 +338,7 @@ async def test_cycle2_guards_no_new_edits_max_cycles_1_worker_edits_and_never_lo
     llm_cap = EditAfterC1LLM()
     assert await MeshAgent(llm=llm_cap, emit=lambda _: None, session_dir=tmp_path / "s3").run("task", asyncio.Event()) is True
     assert llm_cap.forks == 3  # Cycle 1 (2) + Cycle 2 (1); Cycle 3 NEVER runs!
-    assert llm_cap.n == 6
+    assert llm_cap.n == 9
 
     # 4. Worker subagent performing post-Cycle-1 edit triggers Cycle 2 cleanly on worker's incremental diff!
     monkeypatch.delenv("MESH_BLIND_MAX_CYCLES", raising=False)
@@ -392,16 +380,12 @@ async def test_cycle2_guards_no_new_edits_max_cycles_1_worker_edits_and_never_lo
         async def complete(self, history):
             self.n += 1
             if self.n == 1:
-                return _reply(
-                    None,
-                    [
-                        {"id": "e1", "name": "edit", "arguments": {"path": str(w_file), "old_text": "x = 1", "new_text": "x = 2"}},
-                        {"id": "b1", "name": "bash", "arguments": {"command": "echo ok"}},
-                    ],
-                )
+                return _reply(None, [{"id": "e1", "name": "edit", "arguments": {"path": str(w_file), "old_text": "x = 1", "new_text": "x = 2"}}])
             if self.n == 2:
-                return _reply("Draft 1")
+                return _reply(None, [{"id": "b1", "name": "bash", "arguments": {"command": "echo ok"}}])
             if self.n == 3:
+                return _reply("Draft 1")
+            if self.n == 4:
                 return _reply(None, [{"id": "sw", "name": "subagent", "arguments": {"prompt": "fix mod.py", "mode": "worker", "scope": str(work_dir)}}])
             return _reply("Worker fix done.")
 
@@ -480,4 +464,4 @@ def test_oracle_loop_prompts_hygiene(tmp_path):
         "benchmark",
     )
     for term in forbidden:
-        assert term not in combined, f"Forbidden term {term!r} found in Wave 2B prompts"
+        assert term not in combined, f"Forbidden term {term!r} found in verification prompts"

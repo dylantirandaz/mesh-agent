@@ -243,6 +243,9 @@ def _strip_ansi(text: str) -> str:
     return _ANSI_RE.sub("", text) if "\x1b" in text else text
 
 
+_NO_FOLD_LINES = frozenset({"}", "};", "});", "]", "];", ")", ");", "end", "fi", "done", "esac"})
+
+
 def _purify_bash_output(text: str) -> str:
     """Strip ANSI escapes, resolve carriage-return overwrites, and fold >=4 identical consecutive lines."""
     if not text:
@@ -263,7 +266,13 @@ def _purify_bash_output(text: str) -> str:
         while j < n and resolved[j] == resolved[i]:
             j += 1
         run_len = j - i
-        if run_len >= 4:
+        stripped = resolved[i].strip()
+        no_fold = (
+            not stripped
+            or stripped in _NO_FOLD_LINES
+            or (stripped.startswith("</") and stripped.endswith(">"))
+        )
+        if run_len >= 4 and not no_fold:
             out.append(resolved[i])
             out.append(f"[repeated {run_len} times]")
         else:
@@ -1559,14 +1568,24 @@ class ToolExecutor:
             if term.closed and self._terminals.get(term.name) is term:
                 del self._terminals[term.name]
 
-    def spill_if_needed(self, text: str, tag: str, *, head_ratio: float = 0.5, cap: int | None = None) -> str:
+    def spill_if_needed(
+        self,
+        text: str,
+        tag: str,
+        *,
+        head_ratio: float = 0.5,
+        cap: int | None = None,
+        spill_text: str | None = None,
+    ) -> str:
         limit = self.output_cap if cap is None else max(4096, min(self.output_cap, int(cap)))
         raw = text.encode("utf-8", errors="replace")
         if len(raw) <= limit:
             return text
+        full_text = spill_text if spill_text is not None else text
+        full_raw = full_text.encode("utf-8", errors="replace")
         spill_file = self.out_dir / f"{tag}.log"
-        spill_file.write_bytes(raw)
-        lines = text.count("\n") + 1
+        spill_file.write_bytes(full_raw)
+        lines = full_text.count("\n") + 1
         ratio = max(0.2, min(0.8, float(head_ratio)))
         avail = max(3000, limit - 512)
         head_bytes = max(1000, int(avail * ratio))
@@ -1579,7 +1598,7 @@ class ToolExecutor:
         nl_t = tail.find("\n")
         if 0 <= nl_t < len(tail) // 4:
             tail = tail[nl_t + 1 :]
-        return f"{head}\n\n... [spilled {len(raw)} bytes / {lines} lines to {spill_file}] ...\n\n{tail}"
+        return f"{head}\n\n... [spilled {len(full_raw)} bytes / {lines} lines to {spill_file}] ...\n\n{tail}"
 
     @staticmethod
     def _write_remote(
@@ -1678,16 +1697,23 @@ class ToolExecutor:
         held_open: bool = False,
     ) -> tuple[str, bool]:
         text = _purify_bash_output(raw_text)
+        raw_clean = _strip_ansi(raw_text)
+        suffixes: list[str] = []
         if dropped_bytes > 0:
-            text = f"{text}\n[output exceeded {_BASH_MAX_BUFFER_BYTES} bytes; {dropped_bytes} trailing bytes dropped]".strip()
+            suffixes.append(f"[output exceeded {_BASH_MAX_BUFFER_BYTES} bytes; {dropped_bytes} trailing bytes dropped]")
         if held_open:
-            text = f"{text}\n[a background process still holds stdout; redirect it (>file 2>&1 &) to keep it running reliably]".strip()
+            suffixes.append("[a background process still holds stdout; redirect it (>file 2>&1 &) to keep it running reliably]")
         if timed_out:
-            text = f"{text}\n[command timed out after {to_s}s]".strip()
+            suffixes.append(f"[command timed out after {to_s}s]")
         elif rc != 0:
-            text = f"{text}\n[exit code {rc}]".strip()
+            suffixes.append(f"[exit code {rc}]")
+        if suffixes:
+            tail_s = "\n".join(suffixes)
+            text = f"{text}\n{tail_s}".strip()
+            raw_clean = f"{raw_clean}\n{tail_s}".strip()
         elif not text.strip():
             text = "(no output, exit code 0)"
+            raw_clean = text
 
         out_hash = hashlib.sha256(raw_bytes)
         if dropped_bytes > 0:
@@ -1719,7 +1745,7 @@ class ToolExecutor:
                 "the next step unless waiting on a state change]"
             )
         head_ratio = 0.35 if (rc != 0 or timed_out) else 0.5
-        out = self.spill_if_needed(text, tag, head_ratio=head_ratio, cap=_BASH_OUTPUT_CAP)
+        out = self.spill_if_needed(text, tag, head_ratio=head_ratio, cap=_BASH_OUTPUT_CAP, spill_text=raw_clean)
         if notes:
             out = f"{out}\n" + "\n".join(notes)
         return out, timed_out

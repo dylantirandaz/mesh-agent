@@ -42,7 +42,7 @@ async def test_v092_rc1_workers_roll_up_diffs_and_reads_into_6plus2_blind_falsif
     monkeypatch.delenv("MESH_BLIND_VERIFY", raising=False)
     monkeypatch.delenv("MESH_SUBAGENT_OUTPUT_CAP", raising=False)
 
-    assert __version__ == "0.9.5-rc1"
+    assert __version__ == "0.9.5-rc2"
 
     svc_a = tmp_path / "svc_a"
     svc_b = tmp_path / "svc_b"
@@ -135,12 +135,11 @@ async def test_v092_rc1_workers_roll_up_diffs_and_reads_into_6plus2_blind_falsif
                 assert "uppercase" in history[-1]["text"]
                 return _reply(
                     None,
-                    [
-                        {"id": "fix_a", "name": "edit", "arguments": {"path": str(app_a), "old_text": "return x != 'bad'", "new_text": "return x.lower() != 'bad'"}},
-                        {"id": "chk_a", "name": "bash", "arguments": {"command": "echo ok"}},
-                    ],
+                    [{"id": "fix_a", "name": "edit", "arguments": {"path": str(app_a), "old_text": "return x != 'bad'", "new_text": "return x.lower() != 'bad'"}}],
                     cost=0.003,
                 )
+            if self.parent_turn == 4:
+                return _reply(None, [{"id": "chk_a", "name": "bash", "arguments": {"command": "echo ok"}}], cost=0.001)
             return _reply("Fixed uppercase bypass and verified.", cost=0.002)
 
     events = []

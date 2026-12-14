@@ -272,9 +272,14 @@ async def test_blind_falsify_parallel_shards_clean_fast_exit_and_zero_parent_pro
                     [
                         {"id": "r1", "name": "read", "arguments": {"path": str(cfg_ini)}},
                         {"id": "e1", "name": "edit", "arguments": {"path": str(app_py), "old_text": "return True", "new_text": "return bool(x)"}},
-                        {"id": "s1", "name": "subagent", "arguments": {"prompt": "check sub_only.conf"}},
                     ],
                     cost=0.003,
+                )
+            if self.parent_turns == 2:
+                return _reply(
+                    None,
+                    [{"id": "s1", "name": "subagent", "arguments": {"prompt": "check sub_only.conf"}}],
+                    cost=0.001,
                 )
             return _reply("PARENT_PROSE_SECRET_EXCUSE: everything looks totally fine!", cost=0.004)
 
@@ -293,7 +298,7 @@ async def test_blind_falsify_parallel_shards_clean_fast_exit_and_zero_parent_pro
     assert await agent.run("Fix check(x) and verify all components", asyncio.Event()) is True
 
     # Zero extra parent LLM turns when all shards report NO_REPRODUCIBLE_GAP!
-    assert llm.parent_turns == 2
+    assert llm.parent_turns == 3
     assert peak == 2
     assert len(shard_prompts) == 2
     assert shard_caps == [BLIND_FALSIFY_OUTPUT_CAP, BLIND_FALSIFY_OUTPUT_CAP]
@@ -311,11 +316,11 @@ async def test_blind_falsify_parallel_shards_clean_fast_exit_and_zero_parent_pro
     read_only_line = next(ln for ln in cov_prompt.splitlines() if "Files already read with 0 edits" in ln)
     assert str(app_py) not in read_only_line
 
-    # Stdout NDJSON & cost contract: 2 parent + 2 wave-1 sub + 2 blind shards = 6 messages, all numeric cost, zero errors.
+    # Stdout NDJSON & cost contract: 3 parent + 2 wave-1 sub + 2 blind shards = 7 messages, all numeric cost, zero errors.
     assert all(e["type"] in {"message", "tool_call", "tool_result"} for e in events)
     msg_events = [e for e in events if e["type"] == "message"]
-    assert len(msg_events) == 6
-    assert abs(sum(m["usage"]["cost"]["total"] for m in msg_events) - 0.013) < 1e-9
+    assert len(msg_events) == 7
+    assert abs(sum(m["usage"]["cost"]["total"] for m in msg_events) - 0.014) < 1e-9
 
     records = [json.loads(line) for line in agent.session_file.read_text(encoding="utf-8").splitlines()]
     assert any(r["type"] == "blind_verify_start" and r["shards"] == ["bv1", "bv2"] for r in records)
@@ -408,10 +413,13 @@ async def test_blind_falsify_findings_reenter_parent_hot_cache_guards_empty_asst
                 if self.parent_turns == 1:
                     return _reply(
                         None,
-                        [
-                            {"id": "e1", "name": "edit", "arguments": {"path": str(app_py), "old_text": "allow = True", "new_text": "allow = False"}},
-                            {"id": "b1", "name": "bash", "arguments": {"command": "echo ok"}},
-                        ],
+                        [{"id": "e1", "name": "edit", "arguments": {"path": str(app_py), "old_text": "allow = True", "new_text": "allow = False"}}],
+                        input_tok=500,
+                    )
+                if self.parent_turns == 2:
+                    return _reply(
+                        None,
+                        [{"id": "b1", "name": "bash", "arguments": {"command": "echo ok"}}],
                         input_tok=500,
                     )
                 return _reply(None, [{"id": f"r{self.parent_turns}", "name": "read", "arguments": {"path": str(app_py)}}], input_tok=500)
@@ -476,14 +484,7 @@ async def test_blind_falsify_shard_errors_never_injected_as_fake_findings_or_std
         async def complete(self, history):
             self.parent_turns += 1
             if self.parent_turns == 1:
-                return _reply(
-                    None,
-                    [
-                        {"id": "w1", "name": "write", "arguments": {"path": str(f), "content": "y\n"}},
-                        {"id": "b1", "name": "bash", "arguments": {"command": "echo ok"}},
-                    ],
-                    cost=0.002,
-                )
+                return _reply(None, [{"id": "r1", "name": "read", "arguments": {"path": str(f)}}], cost=0.002)
             return _reply("Done.", cost=0.003)
 
     events = []

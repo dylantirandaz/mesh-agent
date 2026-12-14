@@ -1,4 +1,4 @@
-"""End-to-end integration tests for unified v0.9.3-rc1 (Wave 2A + 2B + 2C)."""
+"""End-to-end integration tests for v0.9.3-rc1 (SSH bash, oracle loop, and terminal state)."""
 
 from __future__ import annotations
 
@@ -47,7 +47,7 @@ async def test_v093_rc1_revert_after_cycle1_triggers_cycle2_delta_recheck(tmp_pa
     monkeypatch.delenv("MESH_BLIND_VERIFY", raising=False)
     monkeypatch.setenv("MESH_BLIND_MAX_CYCLES", "2")
 
-    assert __version__ == "0.9.5-rc1"
+    assert __version__ == "0.9.5-rc2"
     target = tmp_path / "handler.py"
     target.write_text("def ok():\n    return 1\n", encoding="utf-8")
 
@@ -75,24 +75,16 @@ async def test_v093_rc1_revert_after_cycle1_triggers_cycle2_delta_recheck(tmp_pa
         async def complete(self, history, *, tool_choice=None):
             self.parent_turn += 1
             if self.parent_turn == 1:
-                return _reply(
-                    None,
-                    [
-                        {"id": "e1", "name": "edit", "arguments": {"path": str(target), "old_text": "return 1", "new_text": "return 2"}},
-                        {"id": "b1", "name": "bash", "arguments": {"command": "echo ok"}},
-                    ],
-                )
+                return _reply(None, [{"id": "e1", "name": "edit", "arguments": {"path": str(target), "old_text": "return 1", "new_text": "return 2"}}])
             if self.parent_turn == 2:
-                return _reply("candidate done")
+                return _reply(None, [{"id": "b1", "name": "bash", "arguments": {"command": "echo ok"}}])
             if self.parent_turn == 3:
+                return _reply("candidate done")
+            if self.parent_turn == 4:
                 # Parent reverts using edit(revert=True) after Cycle 1 findings -> must trigger Cycle-2 bv1_c2!
-                return _reply(
-                    None,
-                    [
-                        {"id": "rev1", "name": "edit", "arguments": {"path": str(target), "revert": True}},
-                        {"id": "b2", "name": "bash", "arguments": {"command": "echo ok"}},
-                    ],
-                )
+                return _reply(None, [{"id": "rev1", "name": "edit", "arguments": {"path": str(target), "revert": True}}])
+            if self.parent_turn == 5:
+                return _reply(None, [{"id": "b2", "name": "bash", "arguments": {"command": "echo ok"}}])
             return _reply("reverted and done")
 
     agent = MeshAgent(llm=RevertCycle2LLM(), emit=lambda _: None, session_dir=tmp_path / "sessions")

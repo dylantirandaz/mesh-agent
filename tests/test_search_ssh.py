@@ -1,4 +1,4 @@
-"""Unit tests for bash(host=...), inline syntax check, edit revert, and schema/critic safety."""
+"""Unit tests for bash(host=...), inline syntax check, edit revert, and schema/prompt hygiene."""
 
 from __future__ import annotations
 
@@ -29,7 +29,7 @@ from mesh_agent.tools import (
 
 
 def test_search_pruned_schemas_and_prompt_hygiene(tmp_path):
-    assert __version__ == "0.9.5-rc1"
+    assert __version__ == "0.9.5-rc2"
     names = [t["name"] for t in MESH_TOOL_DEFS]
     assert names == ["bash", "read", "edit", "write", "terminal", "subagent"]
     assert SUBAGENT_ALLOWED_TOOLS == frozenset({"bash", "read"})

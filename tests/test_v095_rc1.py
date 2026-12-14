@@ -65,11 +65,8 @@ async def test_openrouter_omits_tool_choice_none_and_wrapup_uses_tail_note(tmp_p
                     seen_calls.append((tool_choice, json.loads(json.dumps(history))))
                     if self.n <= 2:
                         return _reply(None, [{"id": f"r{self.n}", "name": "read", "arguments": {"path": str(target), "offset": self.n}}])
-                    # Wrap-up turn (3rd call): return stray tool call to confirm it is ignored.
-                    return _reply(
-                        "Summary: app.py inspected.",
-                        [{"id": "stray", "name": "read", "arguments": {"path": str(target)}}],
-                    )
+                    # Compliant wrap-up turn (3rd call): no tool calls, zero KV-cache bust!
+                    return _reply("Summary: app.py inspected.")
 
             return Sub()
 
@@ -403,7 +400,7 @@ async def test_mechanical_oracle_replay_pass_fail_bounce_and_cap(tmp_path):
     oracles_ev = [r for r in records if r["type"] == "oracle_replay"]
     assert [(r["status"], r["count"]) for r in oracles_ev] == [("failed", 1), ("passed", 1)]
 
-    # Case 2: Persistent failure stops after ORACLE_MAX_BOUNCES=2 (no infinite loop).
+    # Case 2: Persistent failure stops after ORACLE_MAX_BOUNCES=1 (no infinite loop).
     class AlwaysFailOracleLLM:
         def __init__(self):
             self.n = 0
@@ -418,7 +415,7 @@ async def test_mechanical_oracle_replay_pass_fail_bounce_and_cap(tmp_path):
     llm2 = AlwaysFailOracleLLM()
     agent2 = MeshAgent(llm=llm2, emit=lambda _: None, session_dir=tmp_path / "o2", max_subagents=0)
     assert await agent2.run("run", asyncio.Event()) is True
-    assert llm2.n == 4  # turn 1 write, turn 2 bounce #1, turn 3 bounce #2, turn 4 exits cleanly
+    assert llm2.n == 3  # turn 1 write, turn 2 bounce #1, turn 3 exits cleanly
 
 
 async def test_unverified_edit_bounce_and_internal_path_exclusion(tmp_path):
@@ -616,7 +613,7 @@ async def test_stagnation_nudges_time_budget_early_yield_and_runtime_header(tmp_
 
 
 def test_v095_version_schema_and_prompt_hygiene(tmp_path):
-    assert __version__ == "0.9.5-rc1"
+    assert __version__ == "0.9.5-rc2"
     sub_def = next(t for t in MESH_TOOL_DEFS if t["name"] == "subagent")
     assert "Calls block synchronously until completion" in sub_def["description"]
     assert "already-exhausted surfaces to skip" in sub_def["description"]
@@ -783,5 +780,220 @@ async def test_append_only_prefix_below_threshold_and_parent_12kb_bash_cap(tmp_p
         cur = seen_histories[idx]
         assert len(cur) > len(prev)
         assert cur[: len(prev)] == prev, f"Prefix mutated between turn {idx} and {idx + 1}!"
+
+
+# ----- 9. v0.9.5-rc2 Red-Team Regression Tests (All 8 Fixes) --------------------------------
+
+
+async def test_rc2_openrouter_disobedient_summary_and_wrapup_fallback(tmp_path):
+    # 1. _summarize rejects tool_calls + transitional narration so compaction falls back to _digest safely.
+    class DisobedientSummaryLLM:
+        provider = "openrouter"
+
+        async def complete_summary(self, history):
+            return _reply("Let me check notes.md first.", [{"id": "t1", "name": "read", "arguments": {"path": "notes.md"}}])
+
+    a = MeshAgent(llm=DisobedientSummaryLLM(), emit=lambda _: None, session_dir=tmp_path / "s_sum")
+    text, err = await a._summarize([{"role": "system", "text": "s"}, {"role": "user", "text": "u"}])
+    assert text is None and "tool calls" in err
+
+    # 2. _wrapup_subagent on OpenRouter retries ONCE with tool_choice="none" ONLY when tool_calls are emitted.
+    f = tmp_path / "svc.py"
+    f.write_text("ok = True\n", encoding="utf-8")
+    wrap_tcs: list[Any] = []
+
+    class DisobedientWrapLLM:
+        provider = "openrouter"
+
+        def __init__(self):
+            self.n = 0
+
+        async def complete(self, history, *, tool_choice=None):
+            self.n += 1
+            if self.n == 1:
+                return _reply(None, [{"id": "r1", "name": "read", "arguments": {"path": str(f)}}])
+            wrap_tcs.append(tool_choice)
+            if len(wrap_tcs) == 1:
+                return _reply("Let me run one more check:", [{"id": "bad", "name": "read", "arguments": {"path": str(f)}}])
+            return _reply("Real evidence-backed wrap-up summary.")
+
+    sub = MeshAgent(llm=DisobedientWrapLLM(), emit=lambda _: None, session_dir=tmp_path / "s_wrap", depth=1, subagent_id="s1")
+    assert await sub.run("audit svc.py", asyncio.Event(), max_turns=1) is True
+    assert wrap_tcs == [None, "none"]
+    assert sub._last_text == "Real evidence-backed wrap-up summary."
+
+
+async def test_rc2_purify_preserves_blank_and_closing_lines_and_lossless_spill(tmp_path):
+    # Blank lines, Ruby/JS/HTML/sh closing delimiters must NEVER fold into [repeated N times].
+    code_out = (
+        "\n\n\n\n"
+        "      end\n      end\n      end\n      end\n"
+        "    }\n    }\n    }\n    }\n"
+        "  </div>\n  </div>\n  </div>\n  </div>\n"
+        "  fi\n  fi\n  fi\n  fi\n"
+        "noisy\nnoisy\nnoisy\nnoisy\n"
+    )
+    purified = _purify_bash_output(code_out)
+    assert purified.count("      end") == 4
+    assert purified.count("    }") == 4
+    assert purified.count("  </div>") == 4
+    assert purified.count("  fi") == 4
+    assert "noisy\n[repeated 4 times]" in purified
+    assert "\n[repeated 4 times]" not in purified.split("noisy", 1)[0]
+
+    # Spilled bash log file stores unfolded _strip_ansi(raw_text) losslessly while inline stays purified.
+    tools = ToolExecutor(out_dir=tmp_path / "out_lossless", output_cap=4096)
+    repeated_block = "\n".join(f"\x1b[31mdup_line\x1b[0m" for _ in range(10))
+    big_raw = repeated_block + "\n" + "\n".join(f"item-{i:04d} " + ("q" * 70) for i in range(120))
+    inline, _ = tools._format_bash_output(
+        command="scan",
+        dup_key="scan",
+        raw_bytes=big_raw.encode("utf-8"),
+        raw_text=big_raw,
+        rc=0,
+        timed_out=False,
+        to_s=120,
+        elapsed=0.2,
+        tag="lossless",
+    )
+    assert "[repeated 10 times]" in inline
+    spilled_disk = (tools.out_dir / "lossless.log").read_text(encoding="utf-8")
+    assert "\x1b[" not in spilled_disk
+    assert "[repeated 10 times]" not in spilled_disk
+    assert spilled_disk.count("dup_line") == 10
+
+
+async def test_rc2_oracle_owner_env_pycache_skip_and_worker_passed_skip(tmp_path):
+    agent = MeshAgent(llm=object(), emit=lambda _: None, session_dir=tmp_path / "orc_env", max_subagents=4)
+    # Create non-script clutter (__pycache__/*.pyc + 25 .json files) that must NOT starve real scripts!
+    p_oracles = agent.out_dir / "oracles"
+    (p_oracles / "__pycache__").mkdir(parents=True, exist_ok=True)
+    (p_oracles / "__pycache__" / "mod.cpython-312.pyc").write_bytes(b"\x00\x00")
+    for i in range(25):
+        (p_oracles / f"junk_{i:02d}.json").write_text("{}", encoding="utf-8")
+
+    # Worker oracle under sub_1/oracles checks that MESH_OUT_DIR and TMPDIR point to sub_1!
+    sub1_dir = agent.out_dir / "sub_1"
+    w_oracles = sub1_dir / "oracles"
+    w_oracles.mkdir(parents=True, exist_ok=True)
+    worker_script = w_oracles / "check_env.py"
+    worker_script.write_text(
+        "import os, sys\n"
+        f"want = os.path.realpath({str(sub1_dir)!r})\n"
+        "assert os.path.realpath(os.environ['MESH_OUT_DIR']) == want, os.environ['MESH_OUT_DIR']\n"
+        "assert os.path.realpath(os.environ['TMPDIR']) == want, os.environ['TMPDIR']\n"
+        "print('ENV_OK')\n",
+        encoding="utf-8",
+    )
+
+    found = agent._discover_oracles(executable_only=True)
+    assert found == [str(worker_script)]
+    ran, failures = await agent._run_oracle_replay(asyncio.Event())
+    assert ran == 1 and failures == []
+
+    # When worker already passed and parent _mod_epoch is unchanged, parent skips redundant worker replay.
+    agent._worker_oracle_passed[str(w_oracles.resolve())] = agent.tools._mod_epoch
+    ran_skip, failures_skip = await agent._run_oracle_replay(asyncio.Event())
+    assert ran_skip == 0 and failures_skip == []
+
+    # Once parent modifies a file (_mod_epoch advances), worker oracle is replayed again!
+    agent.tools._mod_epoch += 1
+    ran_again, failures_again = await agent._run_oracle_replay(asyncio.Event())
+    assert ran_again == 1 and failures_again == []
+
+
+async def test_rc2_same_turn_bash_and_edit_still_bounces_plus_p2_fixes(tmp_path, monkeypatch):
+    # 1. P1 #4: same-turn [bash, edit] must STILL trigger the depth-0 unverified-edit bounce!
+    target = tmp_path / "svc.py"
+    target.write_text("x = 1\n", encoding="utf-8")
+    bounces: list[str] = []
+
+    class SameTurnBatchLLM:
+        def __init__(self):
+            self.n = 0
+
+        async def complete(self, history):
+            self.n += 1
+            if self.n == 1:
+                return _reply(
+                    None,
+                    [
+                        {"id": "b1", "name": "bash", "arguments": {"command": "echo pre"}},
+                        {"id": "e1", "name": "edit", "arguments": {"path": str(target), "old_text": "x = 1", "new_text": "x = 2"}},
+                    ],
+                )
+            if self.n == 2:
+                return _reply("Done without post-edit check.")
+            bounces.append(history[-1]["text"])
+            return _reply("Verified after bounce.")
+
+    llm = SameTurnBatchLLM()
+    agent = MeshAgent(llm=llm, emit=lambda _: None, session_dir=tmp_path / "st1", max_subagents=0)
+    assert await agent.run("update svc.py", asyncio.Event()) is True
+    assert llm.n == 3 and len(bounces) == 1 and "without running a verification command afterward" in bounces[0]
+
+    # 2. P2 #5: prose mentioning <function_calls> or inline backticks must NOT trigger markup recovery.
+    assert MeshAgent._has_raw_tool_markup("The parser checks <function_calls> blocks in logs.") is False
+    assert MeshAgent._has_raw_tool_markup('Avoid raw `<invoke name="bash"></invoke>` strings.') is False
+    assert MeshAgent._has_raw_tool_markup('<｜DSML｜invoke name="bash">') is True
+    assert MeshAgent._has_raw_tool_markup('<function_calls>\n<invoke name="read"></invoke>\n</function_calls>') is True
+
+    # 3. P2 #6: MESH_MAX_RESUMES_PER_WORKER=0 blocks resuming any worker (not treated as unlimited).
+    a0 = MeshAgent(llm=object(), emit=lambda _: None, session_dir=tmp_path / "mr0", max_resumes=4, max_resumes_per_worker=0)
+    dummy_sub = MeshAgent(llm=object(), emit=lambda _: None, session_dir=tmp_path / "mr0", depth=1, subagent_id="s1")
+    a0._resumable_subagents["s1"] = dummy_sub
+    msg0, err0 = await a0._run_subagent({"resume": "s1", "prompt": "continue"}, asyncio.Event())
+    assert err0 is False and "per-worker resume limit (0/0)" in msg0
+
+    # 4. P2 #7: resume() clears in-context reads when popping a dangling assistant tool_calls turn.
+    class SimpleResumeLLM:
+        async def complete(self, history):
+            return _reply("Resumed cleanly.")
+
+    sub_r = MeshAgent(llm=SimpleResumeLLM(), emit=lambda _: None, session_dir=tmp_path / "sr1", depth=1, subagent_id="s1")
+    sub_r.tools._in_context_reads[(target.resolve(), 1, 200)] = (b"digest", 1)
+    sub_r._last_history = [
+        {"role": "system", "text": "s"},
+        {"role": "user", "text": "u"},
+        {"role": "assistant", "text": "", "tool_calls": [{"id": "d1", "name": "read", "arguments": {"path": str(target)}}]},
+    ]
+    assert await sub_r.resume("keep going", asyncio.Event(), max_turns=2) is True
+    assert sub_r.tools._in_context_reads == {}
+
+    # 5. P2 #8: CLI config keys maxResumesPerWorker & timeBudgetS wired and validated.
+    import io
+    from mesh_agent import __main__ as cli
+
+    cfg = tmp_path / "cfg_rc2.json"
+    cfg.write_text(
+        json.dumps(
+            {
+                "provider": "openai",
+                "model": "m",
+                "baseUrl": "http://127.0.0.1:9",
+                "apiKey": "k",
+                "maxResumesPerWorker": 2,
+                "timeBudgetS": 1800,
+            }
+        ),
+        encoding="utf-8",
+    )
+    created: list[MeshAgent] = []
+    real_init = MeshAgent.__init__
+
+    def spy_init(self, *args, **kwargs):
+        real_init(self, *args, **kwargs)
+        created.append(self)
+
+    async def fake_run(self, prompt, stop_event, *, max_turns=None):
+        return True
+
+    monkeypatch.setattr(sys, "stdin", io.StringIO("hello"))
+    monkeypatch.setattr(MeshAgent, "__init__", spy_init)
+    monkeypatch.setattr(MeshAgent, "run", fake_run)
+    assert await cli.amain(["--config", str(cfg)]) == 0
+    assert created[0].max_resumes_per_worker == 2
+    assert created[0]._time_budget_s == 1800.0
+
 
 

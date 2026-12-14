@@ -237,7 +237,7 @@ async def test_openai_and_openrouter_detect_output_cutoffs(monkeypatch):
 
     monkeypatch.setattr(ProxyLLM, "_post", fake_openai)
     oai = ProxyLLM(
-        {"provider": "openai", "model": "gpt-6.2-sol", "baseUrl": "http://model-proxy:8080/openai/v1", "apiKey": "k", "effort": "high"},
+        {"provider": "openai", "model": "gpt-5-mini", "baseUrl": "http://model-proxy:8080/openai/v1", "apiKey": "k", "effort": "high"},
         tools=MESH_TOOL_DEFS,
     )
     r1 = await oai.complete([{"role": "system", "text": "s"}, {"role": "user", "text": "u"}])
@@ -2046,8 +2046,8 @@ def test_parent_cancel_propagates_to_forked_subagent_llms():
 # ----- v0.9.0-rc1 tests ---------------------------------------------------------------------
 
 
-def test_version_is_095_rc1():
-    assert __version__ == "0.9.5-rc1"
+def test_version_is_095_rc2():
+    assert __version__ == "0.9.5-rc2"
 
 
 async def test_no_pre_exit_skeptic_on_long_run(tmp_path, monkeypatch):
