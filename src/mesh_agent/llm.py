@@ -43,6 +43,8 @@ _OVERFLOW_MARKERS = (
     "token limit",
     "maximum number of tokens",
     "range of input length",
+    "exceeds the maximum",
+    "token count",
 )
 _GOOGLE_THINKING_LEVELS = {
     "minimal": "MINIMAL",
@@ -191,6 +193,14 @@ def parse_tool_args(raw: Any) -> dict[str, Any]:
         return raw
     raw_str = str(raw or "{}")
     text = raw_str.strip()
+    try:
+        direct = json.loads(text)
+    except ValueError:
+        pass
+    else:
+        if isinstance(direct, dict):
+            return direct
+        return {"_parse_error": f"tool arguments must be a JSON object, got {type(direct).__name__}"}
     s, e = text.find("{"), text.rfind("}")
     candidates = [text]
     if s != -1 and e > s:
@@ -213,6 +223,35 @@ def parse_tool_args(raw: Any) -> dict[str, Any]:
             )
         }
     return {"_parse_error": f"invalid JSON tool arguments: {text[:200]}"}
+
+
+def _openrouter_msg_chars(msgs: list[dict[str, Any]]) -> int:
+    total = 0
+    for m in msgs:
+        c = m.get("content")
+        if isinstance(c, str):
+            total += len(c)
+        elif isinstance(c, list):
+            for part in c:
+                if isinstance(part, dict) and isinstance(part.get("text"), str):
+                    total += len(part["text"])
+        for tc in m.get("tool_calls") or ():
+            fn = tc.get("function") or {}
+            total += len(str(fn.get("name") or "")) + len(str(fn.get("arguments") or ""))
+        for d in m.get("reasoning_details") or ():
+            if isinstance(d, dict):
+                if isinstance(d.get("text"), str):
+                    total += len(d["text"])
+                if isinstance(d.get("summary"), str):
+                    total += len(d["summary"])
+    return total
+
+
+def _should_retry_without_default_max_tokens(err_text: str, msg_chars: int) -> bool:
+    if is_context_overflow_text(err_text):
+        return msg_chars < 160_000
+    low = err_text.lower()
+    return "max_tokens" in low or "max_completion_tokens" in low
 
 
 def _merge_user_turns(msgs: list[dict[str, Any]], key: str) -> list[dict[str, Any]]:
@@ -262,6 +301,7 @@ class ProxyLLM:
         max_retries: int = 5,
         retry_base_sec: float = 1.0,
         cancel_event: threading.Event | None = None,
+        _omit_default_max_tokens: list[bool] | None = None,
     ) -> None:
         self.provider = str(cfg["provider"])
         self.model = str(cfg["model"])
@@ -288,6 +328,9 @@ class ProxyLLM:
         self.session_id = uuid.uuid4().hex
         self._cfg = dict(cfg)
         self._cancel = cancel_event if cancel_event is not None else threading.Event()
+        self._omit_default_max_tokens = (
+            _omit_default_max_tokens if _omit_default_max_tokens is not None else [False]
+        )
 
     def cancel(self) -> None:
         """Interrupt any in-flight retry backoff sleep on this LLM and its forked subagents."""
@@ -308,6 +351,7 @@ class ProxyLLM:
             max_retries=self.max_retries,
             retry_base_sec=self.retry_base_sec,
             cancel_event=self._cancel,
+            _omit_default_max_tokens=self._omit_default_max_tokens,
         )
 
     def _post(self, url: str, headers: dict[str, str], payload: dict[str, Any]) -> dict[str, Any]:
@@ -456,19 +500,60 @@ class ProxyLLM:
         }
         if tool_choice == "none" and tools_payload:
             body["tool_choice"] = "none"
-        body["max_tokens"] = self.max_tokens if self.max_tokens is not None else OPENROUTER_DEFAULT_MAX_TOKENS
+        used_default_max = self.max_tokens is None and not self._omit_default_max_tokens[0]
+        if self.max_tokens is not None:
+            body["max_tokens"] = self.max_tokens
+        elif used_default_max:
+            body["max_tokens"] = OPENROUTER_DEFAULT_MAX_TOKENS
         if effort == "off":
             body["reasoning"] = {"enabled": False}
         elif effort is not None:
             body["reasoning"] = {"effort": effort}
 
-        raw = await asyncio.to_thread(
-            self._post,
-            f"{self.base_url}/chat/completions",
-            {"Authorization": f"Bearer {self.api_key}", "x-session-id": self.session_id},
-            body,
-        )
-        ch = (raw.get("choices") or [{}])[0]
+        url = f"{self.base_url}/chat/completions"
+        headers = {"Authorization": f"Bearer {self.api_key}", "x-session-id": self.session_id}
+        try:
+            raw = await asyncio.to_thread(self._post, url, headers, body)
+        except HTTPStatusError as exc:
+            if (
+                used_default_max
+                and exc.status in (400, 422)
+                and _should_retry_without_default_max_tokens(exc.body, _openrouter_msg_chars(msgs))
+            ):
+                self._omit_default_max_tokens[0] = True
+                body.pop("max_tokens", None)
+                used_default_max = False
+                raw = await asyncio.to_thread(self._post, url, headers, body)
+            else:
+                raise
+
+        def _extract_or_error(payload: dict[str, Any]) -> str | None:
+            ch0 = (payload.get("choices") or [{}])[0] or {}
+            fr0 = ch0.get("finish_reason")
+            err0 = payload.get("error") or ch0.get("error")
+            if not (err0 or not payload.get("choices") or fr0 == "error"):
+                return None
+            detail = err0.get("message") if isinstance(err0, dict) else err0
+            if isinstance(err0, dict) and isinstance(err0.get("metadata"), dict):
+                meta_raw = err0["metadata"].get("raw")
+                if isinstance(meta_raw, str) and meta_raw.strip() and meta_raw.strip() not in str(detail or ""):
+                    snippet = meta_raw.strip()[:300]
+                    detail = f"{detail}: {snippet}" if detail else snippet
+            return str(detail or "OpenRouter returned no choices")
+
+        api_error = _extract_or_error(raw)
+        if (
+            used_default_max
+            and api_error is not None
+            and _should_retry_without_default_max_tokens(api_error, _openrouter_msg_chars(msgs))
+        ):
+            self._omit_default_max_tokens[0] = True
+            body.pop("max_tokens", None)
+            used_default_max = False
+            raw = await asyncio.to_thread(self._post, url, headers, body)
+            api_error = _extract_or_error(raw)
+
+        ch = (raw.get("choices") or [{}])[0] or {}
         msg = ch.get("message") or {}
         finish_reason = ch.get("finish_reason")
         u = raw.get("usage") or {}
@@ -493,16 +578,6 @@ class ProxyLLM:
             }
             for tc in (msg.get("tool_calls") or [])
         ]
-        err = raw.get("error") or ch.get("error")
-        api_error = None
-        if err or not raw.get("choices") or finish_reason == "error":
-            detail = err.get("message") if isinstance(err, dict) else err
-            if isinstance(err, dict) and isinstance(err.get("metadata"), dict):
-                meta_raw = err["metadata"].get("raw")
-                if isinstance(meta_raw, str) and meta_raw.strip() and meta_raw.strip() not in str(detail or ""):
-                    snippet = meta_raw.strip()[:300]
-                    detail = f"{detail}: {snippet}" if detail else snippet
-            api_error = str(detail or "OpenRouter returned no choices")
         r_details = msg.get("reasoning_details") if isinstance(msg.get("reasoning_details"), list) else None
         return {
             "text": msg.get("content") or None,

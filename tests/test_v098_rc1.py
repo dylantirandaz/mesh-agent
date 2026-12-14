@@ -13,7 +13,13 @@ import pytest
 from mesh_agent import __version__
 import mesh_agent.__main__ as main_mod
 from mesh_agent.agent import MeshAgent, _estimate_history_tokens, default_compact_threshold
-from mesh_agent.llm import HTTPStatusError, OPENROUTER_DEFAULT_MAX_TOKENS, ProxyLLM, parse_tool_args
+from mesh_agent.llm import (
+    HTTPStatusError,
+    OPENROUTER_DEFAULT_MAX_TOKENS,
+    ProxyLLM,
+    is_context_overflow_text,
+    parse_tool_args,
+)
 from mesh_agent.tools import MESH_TOOL_DEFS
 
 
@@ -44,7 +50,7 @@ def _reply(
 
 
 def test_v098_version_and_defaults(tmp_path):
-    assert __version__ == "0.9.8-rc3"
+    assert __version__ == "0.9.8-rc4"
     assert default_compact_threshold("tinker", "any/model") == 50_000
     assert default_compact_threshold("TINKER", "") == 50_000
     for provider in ("openrouter", "openai", "anthropic", "google", ""):
@@ -514,3 +520,118 @@ async def test_agent_delivers_oversized_parse_error_hint_to_model(tmp_path, monk
         assert res["is_error"] is True
         assert f"oversized payload ({len(raw_bad)} chars)" in res["content"]
         assert "heredoc/chunks" in res["content"]
+
+
+def test_overflow_markers_and_non_dict_json_tool_args():
+    assert is_context_overflow_text("Requested token count exceeds the model's maximum") is True
+    assert is_context_overflow_text("Invalid max_tokens value, the valid range of max_tokens is [1, 8192]") is False
+
+    assert parse_tool_args("[1, 2, 3]") == {"_parse_error": "tool arguments must be a JSON object, got list"}
+    assert parse_tool_args("123") == {"_parse_error": "tool arguments must be a JSON object, got int"}
+    assert parse_tool_args("null") == {"_parse_error": "tool arguments must be a JSON object, got NoneType"}
+    assert parse_tool_args('"hello"') == {"_parse_error": "tool arguments must be a JSON object, got str"}
+
+
+async def test_openrouter_default_max_tokens_fallback_sticky_and_large_ctx_guard(monkeypatch):
+    base_cfg = {
+        "provider": "openrouter",
+        "model": "vendor/model",
+        "baseUrl": "https://example.invalid/openrouter/v1",
+        "apiKey": "k",
+    }
+    small_hist = [{"role": "system", "text": "sys"}, {"role": "user", "text": "hello"}]
+    ok_raw = {
+        "choices": [{"finish_reason": "stop", "message": {"content": "ok"}}],
+        "usage": {"prompt_tokens": 50, "completion_tokens": 5, "cost": 0.001},
+    }
+
+    # 1. HTTP 400 max_tokens rejection -> sticky drop, retries once without max_tokens, shared with forked subagents.
+    seen: list[dict[str, Any]] = []
+
+    def fake_400_max_tokens(self, url, headers, body):
+        seen.append(dict(body))
+        if "max_tokens" in body:
+            raise HTTPStatusError(400, "Invalid max_tokens value, the valid range of max_tokens is [1, 8192]")
+        return ok_raw
+
+    monkeypatch.setattr(ProxyLLM, "_post", fake_400_max_tokens)
+    llm1 = ProxyLLM(base_cfg, tools=MESH_TOOL_DEFS)
+    sub1 = llm1.fork_subagent(MESH_TOOL_DEFS[:2])
+    r1 = await llm1.complete(small_hist)
+    assert r1["text"] == "ok" and r1["api_error"] is None
+    assert len(seen) == 2
+    assert seen[0]["max_tokens"] == OPENROUTER_DEFAULT_MAX_TOKENS
+    assert "max_tokens" not in seen[1]
+    # Forked subagent shares the sticky flag and omits max_tokens immediately (no wasted 400).
+    await sub1.complete(small_hist)
+    assert len(seen) == 3 and "max_tokens" not in seen[2]
+
+    # 2. HTTP-200 wrapped error with metadata.raw mentioning max_tokens -> sticky drop and retry once.
+    seen.clear()
+
+    def fake_200_max_tokens(self, url, headers, body):
+        seen.append(dict(body))
+        if "max_tokens" in body:
+            return {
+                "error": {
+                    "message": "Provider returned error",
+                    "metadata": {"raw": "max_tokens must be <= 8192"},
+                }
+            }
+        return ok_raw
+
+    monkeypatch.setattr(ProxyLLM, "_post", fake_200_max_tokens)
+    llm2 = ProxyLLM(base_cfg, tools=MESH_TOOL_DEFS)
+    r2 = await llm2.complete(small_hist)
+    assert r2["text"] == "ok" and r2["api_error"] is None
+    assert len(seen) == 2 and "max_tokens" in seen[0] and "max_tokens" not in seen[1]
+
+    # 3. Small-context (<160K chars) Turn-1 overflow -> drops default max_tokens and recovers.
+    seen.clear()
+
+    def fake_small_ctx_overflow(self, url, headers, body):
+        seen.append(dict(body))
+        if "max_tokens" in body:
+            raise HTTPStatusError(400, "This model's maximum context length is 32768 tokens")
+        return ok_raw
+
+    monkeypatch.setattr(ProxyLLM, "_post", fake_small_ctx_overflow)
+    llm3 = ProxyLLM(base_cfg, tools=MESH_TOOL_DEFS)
+    r3 = await llm3.complete(small_hist)
+    assert r3["text"] == "ok"
+    assert len(seen) == 2 and "max_tokens" in seen[0] and "max_tokens" not in seen[1]
+
+    # 4. Large-context (>=160K chars) overflow MUST NOT drop default max_tokens (lets _run_loop compact & clamp).
+    seen.clear()
+    big_hist = [{"role": "system", "text": "S" * 10_000}, {"role": "user", "text": "U" * 200_000}]
+
+    def fake_large_ctx_overflow(self, url, headers, body):
+        seen.append(dict(body))
+        raise HTTPStatusError(400, "This model's maximum context length is 200000 tokens")
+
+    monkeypatch.setattr(ProxyLLM, "_post", fake_large_ctx_overflow)
+    llm4 = ProxyLLM(base_cfg, tools=MESH_TOOL_DEFS)
+    with pytest.raises(HTTPStatusError):
+        await llm4.complete(big_hist)
+    assert len(seen) == 1 and seen[0]["max_tokens"] == OPENROUTER_DEFAULT_MAX_TOKENS
+    assert llm4._omit_default_max_tokens == [False]
+
+    # 5. Explicit cfg["maxTokens"] NEVER drops max_tokens on 400, and unrelated 400 never retries.
+    seen.clear()
+    monkeypatch.setattr(ProxyLLM, "_post", fake_400_max_tokens)
+    llm5 = ProxyLLM({**base_cfg, "maxTokens": 32768}, tools=MESH_TOOL_DEFS)
+    with pytest.raises(HTTPStatusError):
+        await llm5.complete(small_hist)
+    assert len(seen) == 1 and seen[0]["max_tokens"] == 32768
+
+    seen.clear()
+
+    def fake_unrelated_400(self, url, headers, body):
+        seen.append(dict(body))
+        raise HTTPStatusError(400, "invalid model id")
+
+    monkeypatch.setattr(ProxyLLM, "_post", fake_unrelated_400)
+    llm6 = ProxyLLM(base_cfg, tools=MESH_TOOL_DEFS)
+    with pytest.raises(HTTPStatusError):
+        await llm6.complete(small_hist)
+    assert len(seen) == 1 and llm6._omit_default_max_tokens == [False]
