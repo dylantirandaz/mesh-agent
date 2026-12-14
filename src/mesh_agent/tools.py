@@ -25,7 +25,7 @@ from urllib.request import url2pathname
 import warnings
 
 from .local_edits import Hunks, plan_edits
-from .local_files import LocalChangeSet, LocalFiles
+from .local_files import LocalChangeSet, LocalFiles, _Revision
 
 
 _TERMINAL_ACTIONS = ("start", "send", "poll", "list", "stop")
@@ -59,12 +59,17 @@ _KNOWN_SIGNAL_NAMES = frozenset(
         "PROF", "WINCH", "IO", "POLL", "PWR", "SYS",
     }
 )
-_PKILL_FOREGROUND_RE = re.compile(
-    r"(?:^|[\s'\"\\])(?:-[FD](?=$|[\s'\"\\]|FOREGROUND\b)|--(?:nodaemon|foreground)(?=$|[\s'\"\\=]))"
+_PID_INT_RE = re.compile(r"^[+-]?\d+$")
+_PKILL_DAEMON_OFF_RE = re.compile(r"\bdaemon\s+off\b", re.IGNORECASE)
+_PKILL_LONG_FG_RE = re.compile(r"(?:^|[\s'\"\\])--(?:nodaemon|foreground)(?=$|[\s'\"\\=])")
+_PKILL_SHORT_FG_RE = re.compile(r"(?:^|[\s'\"\\])-[FD](?=$|[\s'\"\\]|FOREGROUND\b)")
+_NON_DAEMON_UTILS = frozenset(
+    {"tail", "awk", "gawk", "mawk", "grep", "egrep", "fgrep", "rg", "curl", "ssh", "scp", "sftp", "less"}
 )
 _SHELL_KEYWORDS = frozenset({"if", "then", "elif", "else", "do", "while", "until", "time", "!", "{"})
 _SSH_ARG_OPTS = frozenset({"-b", "-c", "-D", "-E", "-e", "-F", "-I", "-i", "-J", "-L", "-l", "-m", "-O", "-o", "-p", "-Q", "-R", "-S", "-W", "-w"})
-_SUDO_ARG_OPTS = frozenset({"-u", "-g", "-h", "-p", "-r", "-t", "-C", "-T", "-U", "--user", "--group", "--host", "--prompt", "--role", "--type", "--close-from", "--command-timeout"})
+_SUDO_ARG_OPTS = frozenset({"-u", "-g", "-h", "-p", "-r", "-t", "-C", "-T", "-U", "-a", "--user", "--group", "--host", "--prompt", "--role", "--type", "--close-from", "--command-timeout"})
+_RUNUSER_ARG_OPTS = frozenset({"-u", "-g", "-G", "-s", "-w", "-l", "--user", "--group", "--supp-group", "--shell", "--whitelist-environment", "--login"})
 _PKILL_ARG_OPTS = frozenset({"-u", "-U", "-g", "-G", "-P", "-s", "-t", "-F", "-O", "--euid", "--uid", "--pgroup", "--group", "--parent", "--session", "--terminal", "--pidfile", "--older", "--ns", "--nslist"})
 
 
@@ -707,7 +712,7 @@ def _unwrap_shell_command(tokens: list[str]) -> list[str]:
             i += 1
             continue
         base = posixpath.basename(tok)
-        if base in ("command", "builtin", "exec", "nohup", "setsid"):
+        if base in ("command", "builtin", "exec", "nohup", "setsid", "busybox"):
             i += 1
             while i < n and tokens[i].startswith("-") and tokens[i] != "-":
                 flag = tokens[i]
@@ -737,7 +742,7 @@ def _unwrap_shell_command(tokens: list[str]) -> list[str]:
                     continue
                 break
             continue
-        if base == "sudo":
+        if base in ("sudo", "doas"):
             i += 1
             while i < n:
                 arg = tokens[i]
@@ -751,6 +756,23 @@ def _unwrap_shell_command(tokens: list[str]) -> list[str]:
                     i += 1
                     continue
                 if _ENV_ASSIGN_RE.match(arg):
+                    i += 1
+                    continue
+                break
+            continue
+        if base == "runuser":
+            if any(a in ("-c", "--command") or a.startswith("--command=") for a in tokens[i + 1 :]):
+                break
+            i += 1
+            while i < n:
+                arg = tokens[i]
+                if arg == "--":
+                    i += 1
+                    break
+                if arg in _RUNUSER_ARG_OPTS:
+                    i += 2
+                    continue
+                if arg.startswith("-") and arg != "-":
                     i += 1
                     continue
                 break
@@ -816,11 +838,12 @@ def _check_kill_cmd(tokens: list[str]) -> str | None:
         else:
             pids.append(arg)
         i += 1
-    if not any(p.lstrip("+").isdigit() and int(p) == 1 for p in pids):
+    hit = next((p for p in pids if _PID_INT_RE.match(p) and int(p) in (1, -1)), None)
+    if hit is None:
         return None
     if sig is not None and sig.strip().upper() in _PID1_SAFE_SIGNALS:
         return None
-    return f"terminating signal to PID 1 ({' '.join(tokens[:4])})"
+    return f"terminating signal to PID {hit} ({' '.join(tokens[:4])})"
 
 
 def _check_pkill_cmd(tokens: list[str]) -> str | None:
@@ -870,8 +893,12 @@ def _check_pkill_cmd(tokens: list[str]) -> str | None:
     if sig is not None and sig.strip().upper() in _PID1_SAFE_SIGNALS:
         return None
     for pat in patterns:
-        if _PKILL_FOREGROUND_RE.search(pat):
+        if _PKILL_DAEMON_OFF_RE.search(pat) or _PKILL_LONG_FG_RE.search(pat):
             return f"pkill -f targeting foreground daemon pattern {pat!r}"
+        if _PKILL_SHORT_FG_RE.search(pat):
+            first_tok = re.split(r"[\s'\"\\]+", pat.strip().lstrip("^"))[0] if pat.strip() else ""
+            if posixpath.basename(first_tok) not in _NON_DAEMON_UTILS:
+                return f"pkill -f targeting foreground daemon pattern {pat!r}"
     return None
 
 
@@ -906,7 +933,7 @@ def _check_pid1_guard(command: str, *, _depth: int = 0) -> str | None:
                             return err
                     break
                 j += 1
-        elif base == "su":
+        elif base in ("su", "runuser"):
             j = 1
             while j < len(tokens):
                 arg = tokens[j]
@@ -935,8 +962,11 @@ def _check_pid1_guard(command: str, *, _depth: int = 0) -> str | None:
                     j += 1
                     continue
                 break
-            if j + 1 < len(tokens):
-                remote_cmd = " ".join(tokens[j + 1 :])
+            rest = tokens[j + 1 :]
+            if rest and rest[0] == "--":
+                rest = rest[1:]
+            if rest:
+                remote_cmd = " ".join(rest)
                 err = _check_pid1_guard(remote_cmd, _depth=_depth + 1)
                 if err is not None:
                     return err
@@ -1208,6 +1238,7 @@ class ToolExecutor:
         self._bash_commands = 0
         self._orig_snapshots: dict[tuple[str, str], bytes | None] = {}
         self._latest_snapshots: dict[tuple[str, str], bytes | None] = {}
+        self._latest_digests: dict[tuple[str, str], bytes] = {}
         self._orig_snapshot_bytes = 0
         self._latest_snapshot_bytes = 0
         self._checkpoint_active = False
@@ -1352,6 +1383,8 @@ class ToolExecutor:
                     self._checkpoint_snapshots, "_checkpoint_snapshot_bytes", key, orig_bytes, overwrite=False
                 )
             self._store_snapshot_locked(self._latest_snapshots, "_latest_snapshot_bytes", key, new_bytes, overwrite=True)
+            if new_bytes is not None:
+                self._latest_digests[key] = hashlib.sha256(new_bytes).digest()
 
     def checkpoint_modifications(self) -> None:
         """Mark current modified-file state as the baseline for a subsequent incremental diff."""
@@ -1373,6 +1406,7 @@ class ToolExecutor:
             hosts = list(other._touched_hosts)
             origs = dict(other._orig_snapshots)
             latests = dict(other._latest_snapshots)
+            digests = dict(other._latest_digests)
         with self._track_lock:
             for key in reads:
                 self._read_paths.pop(key, None)
@@ -1382,9 +1416,14 @@ class ToolExecutor:
                 self._touched_hosts[h] = None
             for key in mods:
                 already_mod = key in self._modified_paths
+                prev_digest = self._latest_digests.get(key)
+                new_digest = digests.get(key)
                 prev_latest = self._latest_snapshots.get(key)
                 new_latest = latests.get(key)
-                changed = (not already_mod) or (new_latest is None) or (prev_latest != new_latest)
+                if prev_digest is not None and new_digest is not None:
+                    changed = (not already_mod) or (prev_digest != new_digest)
+                else:
+                    changed = (not already_mod) or (new_latest is None) or (prev_latest != new_latest)
                 self._modified_paths.pop(key, None)
                 self._modified_paths[key] = None
                 if key in origs:
@@ -1398,6 +1437,8 @@ class ToolExecutor:
                         )
                 if key in latests:
                     self._store_snapshot_locked(self._latest_snapshots, "_latest_snapshot_bytes", key, latests[key], overwrite=True)
+                if new_digest is not None:
+                    self._latest_digests[key] = new_digest
 
     def build_unified_diffs(self, *, max_chars: int = 12_000, since_checkpoint: bool = False) -> str:
         """Build bounded unified diffs for all files modified via edit/write (or only since checkpoint)."""
@@ -1805,10 +1846,16 @@ class ToolExecutor:
                 f"revert error ({path_str}): original snapshot unavailable "
                 "(file exceeded snapshot cap or was a remote full-file write)"
             ), True
+        cur = source.read_bytes() if source.is_file() else None
+        self._local._remember(
+            Path(path_str),
+            _Revision(source, hashlib.sha256(cur).digest() if cur is not None else None),
+        )
         message = f"Reverted {path_str} to original snapshot ({len(orig)} bytes)."
-        msg = self._local.replace(Path(path_str), orig, None, source=source, message=message)
+        msg = self._local.replace(Path(path_str), orig, cur, source=source, message=message)
         with self._track_lock:
             self._store_snapshot_locked(self._latest_snapshots, "_latest_snapshot_bytes", key, orig, overwrite=True)
+            self._latest_digests[key] = hashlib.sha256(orig).digest()
             if self._checkpoint_active:
                 self._since_checkpoint_mods.pop(key, None)
                 self._since_checkpoint_mods[key] = None
@@ -1840,6 +1887,7 @@ class ToolExecutor:
         self._record_host(target)
         with self._track_lock:
             self._store_snapshot_locked(self._latest_snapshots, "_latest_snapshot_bytes", key, orig, overwrite=True)
+            self._latest_digests[key] = hashlib.sha256(orig).digest()
             if self._checkpoint_active:
                 self._since_checkpoint_mods.pop(key, None)
                 self._since_checkpoint_mods[key] = None

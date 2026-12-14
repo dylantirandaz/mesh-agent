@@ -26,7 +26,7 @@ def _raw_offset(text: str, offset: int) -> int:
     return offset
 
 
-def _replacement(text: str, old: str, new: str) -> _Change:
+def _replacement(text: str, old: str, new: str, *, default_eol: str | None = None) -> _Change:
     # read() presents LF between lines. Explicit carriage returns request an
     # exact literal match. Never match just half of a CRLF pair.
     logical = "\r" in text and "\n" in old and "\r" not in old
@@ -42,16 +42,18 @@ def _replacement(text: str, old: str, new: str) -> _Change:
     elif (start and text.startswith("\r\n", start - 1)) or text.startswith("\r\n", stop - 1):
         raise ValueError("old_text splits a CRLF line break. Include the full line break.")
 
-    if "\r" in text and "\n" in new and "\r" not in new:
+    if ("\r" in text or default_eol is not None) and "\n" in new and "\r" not in new:
         # Carry each replaced separator forward in order. Additional lines
         # inherit the ending of the line being edited, including at EOF.
         breaks = iter(m[0] for m in _EOL.finditer(text, start, stop))
         following = _EOL.search(text, stop)
         if following:
             fallback = following[0]
-        else:
+        elif "\r" in text:
             last = max(text.rfind("\n"), text.rfind("\r"))
             fallback = "\r\n" if last > 0 and text[last - 1:last + 1] == "\r\n" else text[last]
+        else:
+            fallback = default_eol or "\n"
         new = re.sub("\n", lambda _: next(breaks, fallback), new)
     return _Change(start, stop, new)
 
@@ -82,13 +84,14 @@ def _compose(before: str, changes: list[_Change], edit: _Change) -> list[_Change
 
 def plan_edits(original: str, calls: list[Hunks]) -> tuple[str, list[tuple[int, int]]]:
     """Sequential hunks per call, independent calls per file, final character spans."""
+    default_eol = "\r\n" if "\r\n" in original else ("\r" if "\r" in original else None)
     patches: list[_Change] = []
     for index, hunks in enumerate(calls, 1):
         current = original
         changes: list[_Change] = []
         for number, (old, new) in enumerate(hunks, 1):
             try:
-                edit = _replacement(current, old, new)
+                edit = _replacement(current, old, new, default_eol=default_eol)
             except ValueError as exc:
                 prefix = f"call {index} " if len(calls) > 1 else ""
                 prefix += f"hunk {number} " if len(hunks) > 1 else ""

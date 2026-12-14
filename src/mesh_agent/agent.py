@@ -218,7 +218,16 @@ _BLIND_NEG_END_RE = re.compile(
     re.IGNORECASE,
 )
 _BLIND_NEG_START_RE = re.compile(
-    r"^(?:is|was|does|did|cannot|can't|couldn't|won't)\s+not\b|^(?:cannot|can't|couldn't|won't)\b",
+    r"^(?:(?:is|was|does|did)\s+not\b|(?:cannot|can't|couldn't|won't)\b(?!\s+reproduce\b))",
+    re.IGNORECASE,
+)
+_BLIND_CONFLICT_RE = re.compile(
+    r"\b(?:however|regression|failing\s+output|reproduced\b[^.\n]{0,40}\b(?:gap|bug|bypass|fail\w*)|"
+    r"fail(?:ed|ing)\s+(?:check|test|proof|bypass))\b",
+    re.IGNORECASE,
+)
+_BLIND_PROOF_LINE_RE = re.compile(
+    r"[\w./\\-]+:\d+\b.*\b(?:fail\w*|bypass\w*|broken|bug|gap|error|leak\w*|returned\s+[245]\d\d)\b",
     re.IGNORECASE,
 )
 
@@ -227,22 +236,37 @@ def _is_clean_blind_verdict(text: str) -> bool:
     stripped = text.strip()
     if not stripped:
         return True
-    trim = "`*_.:;!?# \t\r\n"
-    raw_lines = [ln.strip() for ln in stripped.splitlines() if ln.strip()]
+    trim = "`*_.:;!?#- \t\r\n"
+    raw_lines = [
+        ln.strip()
+        for ln in stripped.splitlines()
+        if ln.strip() and not ln.strip().startswith(("```", "~~~"))
+    ]
     if not raw_lines:
         return True
 
     def _norm(line: str) -> str:
         return _BLIND_LABEL_RE.sub("", line.strip(trim)).strip(trim)
 
+    def _has_conflict(lines: list[str]) -> bool:
+        return any(_BLIND_CONFLICT_RE.search(ln) or _BLIND_PROOF_LINE_RE.search(ln) for ln in lines)
+
     if _norm(raw_lines[0]) == BLIND_CLEAN_TOKEN:
-        if len(raw_lines) >= 2 and _BLIND_NEG_START_RE.search(raw_lines[1]):
-            return False
+        rest = raw_lines[1:]
+        if rest:
+            lead = re.sub(r"[`*_]", "", rest[0]).strip(trim)
+            if _BLIND_NEG_START_RE.search(lead):
+                return False
+            if _has_conflict(rest):
+                return False
         return True
     if _norm(raw_lines[-1]) == BLIND_CLEAN_TOKEN:
-        if len(raw_lines) >= 2:
-            prev = raw_lines[-2]
+        prev_lines = raw_lines[:-1]
+        if prev_lines:
+            prev = prev_lines[-1]
             if not prev.endswith((".", "!", "?")) and _BLIND_NEG_END_RE.search(prev):
+                return False
+            if _has_conflict(prev_lines):
                 return False
         return True
     return False
@@ -598,14 +622,25 @@ class MeshAgent:
                 f"Tool outputs over {self.output_cap} bytes are saved under {self.out_dir}; inspect them with `read`."
             )
         parent_budget = self._parent_subagent_budget()
-        resume_note = f" + {self.max_resumes} resumes" if self.max_resumes > 0 else ""
+        resume_tool_clause = (
+            ", or pass `resume=\"<id>\"` with a focused follow-up `prompt` to continue an earlier subagent "
+            f"on its warm history (up to {parent_budget} fresh calls + {self.max_resumes} resumes per run).\n"
+            if self.max_resumes > 0
+            else f" (up to {parent_budget} fresh calls per run).\n"
+        )
         subagent_tool_line = (
             "- `subagent`: launch a fresh-context subagent (supports parallel calls; `mode=\"worker\"` with "
             "`bash`, `read`, `edit`, `write`, and `terminal` fenced to a non-overlapping `scope` host or "
-            "directory, or read-only `mode=\"inspect\"` with `bash` and `read` only), or pass `resume=\"<id>\"` "
-            "with a focused follow-up `prompt` to continue an earlier subagent on its warm history "
-            f"(up to {parent_budget} fresh calls{resume_note} per run).\n"
+            "directory, or read-only `mode=\"inspect\"` with `bash` and `read` only)"
+            f"{resume_tool_clause}"
             if parent_budget > 0
+            else ""
+        )
+        resume_disc_clause = (
+            " When a subagent returns `status=TURN_CAP_REACHED` (especially with `files_modified=0`) and "
+            "meaningful time remains, prefer `subagent(resume=\"<id>\", prompt=\"...\")` with a sharper next "
+            "hypothesis before concluding."
+            if self.max_resumes > 0
             else ""
         )
         subagent_discipline_line = (
@@ -613,9 +648,7 @@ class MeshAgent:
             "verification, when multiple independent subsystems or hosts fit within your subagent budget, "
             "dispatch dedicated `mode=\"worker\"` subagents across all of them (one per non-overlapping `scope`) "
             "as the primary mode rather than leaving slots unused and doing shallow leftover checks in the parent; "
-            "use `mode=\"inspect\"` only when you need read-only auditing. When a subagent returns "
-            "`status=TURN_CAP_REACHED` (especially with `files_modified=0`) and meaningful time remains, prefer "
-            "`subagent(resume=\"<id>\", prompt=\"...\")` with a sharper next hypothesis before concluding.\n"
+            f"use `mode=\"inspect\"` only when you need read-only auditing.{resume_disc_clause}\n"
             if parent_budget > 0
             else ""
         )
@@ -978,7 +1011,7 @@ class MeshAgent:
 
     @staticmethod
     def _format_subagent_header(sub_id: str, mode: str, sub: MeshAgent, *, ok: bool) -> str:
-        status = "ERROR" if not ok else ("TURN_CAP_REACHED" if sub._hit_turn_cap else "DONE")
+        status = "TURN_CAP_REACHED" if sub._hit_turn_cap else ("DONE" if ok else "ERROR")
         with sub.tools._track_lock:
             files_modified = len(sub.tools._modified_paths)
             commands = sub.tools._bash_commands
@@ -1517,11 +1550,21 @@ class MeshAgent:
             self._last_error = None
             self._turn_budget += max_turns
             history = list(self._last_history)
-            if history and history[-1].get("role") == "assistant" and history[-1].get("tool_calls"):
-                history.pop()
-            history.append({"role": "user", "text": follow_up})
+            if history and history[-1].get("role") == "assistant":
+                if history[-1].get("tool_calls"):
+                    history.pop()
+                elif not (history[-1].get("text") or "").strip():
+                    patched = {**history[-1], "text": "[no text response]"}
+                    _strip_turn_blocks(patched, has_tool_calls=False)
+                    history[-1] = patched
+            banner = (
+                f"[Resumed with +{max_turns} turns; tools are active again. "
+                "Any prior interactive terminal sessions were closed between runs.]"
+            )
+            resumed_text = f"{banner}\n\n{follow_up}"
+            history.append({"role": "user", "text": resumed_text})
             self._last_history = history
-            self._record_session({"type": "user", "text": follow_up, "resume": True})
+            self._record_session({"type": "user", "text": resumed_text, "resume": True})
             return await self._run_loop(history, follow_up, stop_event, max_turns)
         finally:
             self._active_write_scopes.clear()

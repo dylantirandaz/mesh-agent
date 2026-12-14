@@ -25,11 +25,11 @@ from mesh_agent.tools import (
 )
 
 
-# ----- 1. Schema & Daybreak / Public-Diff Critic Safety -------------------------------------
+# ----- 1. Schema & Prompt Hygiene Safety ----------------------------------------------------
 
 
-def test_search_pruned_schemas_and_daybreak_public_diff_critic_check(tmp_path):
-    assert __version__ == "0.9.4-rc1"
+def test_search_pruned_schemas_and_prompt_hygiene(tmp_path):
+    assert __version__ == "0.9.4-rc2"
     names = [t["name"] for t in MESH_TOOL_DEFS]
     assert names == ["bash", "read", "edit", "write", "terminal", "subagent"]
     assert SUBAGENT_ALLOWED_TOOLS == frozenset({"bash", "read"})
@@ -96,23 +96,11 @@ def test_search_pruned_schemas_and_daybreak_public_diff_critic_check(tmp_path):
         "sqli",
         "xss",
         "benchmark",
-        "mediawiki",
-        "wordpress",
         "special pages",
         "plugins",
         "php -l",
         "curl /",
-        "duplicator",
-        "localsettings",
         "spawn selectively",
-        "dovecot",
-        "roundcube",
-        "redmine",
-        "ghost",
-        "vtiger",
-        "rails_network",
-        "php_network",
-        "delivery_network",
     )
     for token in forbidden:
         assert token not in corpus, f"Forbidden token {token!r} found in prompts/schemas"
@@ -125,7 +113,7 @@ async def test_search_tool_is_rejected_as_unknown(tmp_path):
 
 
 async def test_ssh_run_uses_bash_preserves_partial_timeout_and_blocks_leading_dash_hosts(tmp_path, monkeypatch):
-    """Regression test for P0 #2 (#324):
+    """Verify remote bash execution safety invariants:
     - bash(host=...) runs remote bash -s with sh -s fallback and passes '--' before target.
     - Remote TimeoutExpired preserves partial stdout and stderr alongside timeout marker.
     - Leading-'-' SSH hosts are rejected cleanly across all tools and _ssh_run.

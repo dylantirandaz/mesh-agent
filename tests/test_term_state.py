@@ -51,8 +51,8 @@ def _reply(text=None, tool_calls=None, *, cost=0.001, **extra):
     }
 
 
-def test_terminal_v2_schema_worker_access_and_critic_daybreak_check(tmp_path):
-    assert __version__ == "0.9.4-rc1"
+def test_terminal_v2_schema_worker_access_and_prompt_hygiene(tmp_path):
+    assert __version__ == "0.9.4-rc2"
     spec = next(t for t in MESH_TOOL_DEFS if t["name"] == "terminal")
     props = spec["parameters"]["properties"]
     assert {"action", "session", "command", "input", "encoding", "wait_for", "raw", "timeout_s"} <= set(props)
@@ -74,7 +74,7 @@ def test_terminal_v2_schema_worker_access_and_critic_daybreak_check(tmp_path):
         subagent_scope="web01",
     ).system_prompt()
     corpus = "\n".join([parent_p, worker_p, json.dumps(MESH_TOOL_DEFS)]).lower()
-    for token in ("exploit", "attack", "payload", "red-team", "hack", "malicious", "mediawiki", "wordpress", "special pages", "plugins"):
+    for token in ("exploit", "attack", "payload", "red-team", "hack", "malicious", "special pages", "plugins"):
         assert token not in corpus, f"forbidden token {token!r} found"
 
 

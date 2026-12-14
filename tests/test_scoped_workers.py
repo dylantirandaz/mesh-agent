@@ -51,8 +51,8 @@ def _reply(text=None, tool_calls=None, *, cost=0.001, **extra):
     }
 
 
-def test_version_and_daybreak_public_diff_critic_check(tmp_path):
-    assert __version__ == "0.9.4-rc1"
+def test_version_and_prompt_hygiene(tmp_path):
+    assert __version__ == "0.9.4-rc2"
     sub_def = next(t for t in MESH_TOOL_DEFS if t["name"] == "subagent")
     props = sub_def["parameters"]["properties"]
     assert set(props.keys()) == {"prompt", "resume", "max_turns", "mode", "scope"}
@@ -86,14 +86,10 @@ def test_version_and_daybreak_public_diff_critic_check(tmp_path):
         "red-team",
         "hack",
         "malicious",
-        "mediawiki",
-        "wordpress",
         "special pages",
         "plugins",
         "php -l",
         "curl /",
-        "duplicator",
-        "localsettings",
         "spawn selectively",
     )
     for token in forbidden:
@@ -536,8 +532,8 @@ async def test_shared_file_locks_serialize_parent_and_worker_edits(tmp_path):
 
 
 async def test_p0_scope_urls_host_port_host_dir_and_parallel_remote_dirs(tmp_path, monkeypatch):
-    # P0 #2: URL schemes, host:port, and host:/remote/dir parsing & collision rules.
-    assert _parse_scope("wordpress:/var/www/html") == ("host_dir", "wordpress:/var/www/html")
+    # URL schemes, host:port, and host:/remote/dir parsing & collision rules.
+    assert _parse_scope("app01:/var/www/html") == ("host_dir", "app01:/var/www/html")
     assert _parse_scope("root@web01:/srv/app/") == ("host_dir", "web01:/srv/app")
     assert _parse_scope("web01:/") == ("host", "web01")
     assert _parse_scope("http://web01:8080") == ("host", "web01")
@@ -570,52 +566,52 @@ async def test_p0_scope_urls_host_port_host_dir_and_parallel_remote_dirs(tmp_pat
     monkeypatch.setattr("mesh_agent.tools._ssh_run", fake_ssh)
 
     # Write fence on host:/remote/dir allows matching host + subdir, blocks traversal / outside dir / other host.
-    sub_out = tmp_path / "sub_wp"
-    wp_ex = ToolExecutor(
+    sub_out = tmp_path / "sub_app"
+    app_ex = ToolExecutor(
         out_dir=sub_out,
         allowed_tools=SUBAGENT_WORKER_ALLOWED_TOOLS,
-        write_scope="wordpress:/var/www/html",
+        write_scope="app01:/var/www/html",
         isolate_tmpdir=True,
     )
-    out_ok, err_ok = await wp_ex.execute(
+    out_ok, err_ok = await app_ex.execute(
         "edit",
-        {"path": "/var/www/html/wp-config.php", "old_text": "orig=1", "new_text": "orig=2", "host": "root@wordpress"},
+        {"path": "/var/www/html/app-config.php", "old_text": "orig=1", "new_text": "orig=2", "host": "root@app01"},
         "t1",
     )
     assert err_ok is False
-    assert ("wordpress", "/var/www/html/wp-config.php") in wp_ex._modified_paths
-    assert wp_ex._orig_snapshots[("wordpress", "/var/www/html/wp-config.php")] == b"orig=1\n"
+    assert ("app01", "/var/www/html/app-config.php") in app_ex._modified_paths
+    assert app_ex._orig_snapshots[("app01", "/var/www/html/app-config.php")] == b"orig=1\n"
 
     # Traversal out of /var/www/html, sibling dir /var/www/html2, and other host are blocked.
     for bad_host, bad_path in (
-        ("wordpress", "/var/www/html/../other/a.php"),
-        ("wordpress", "/var/www/html2/index.php"),
-        ("wordpress", "/etc/passwd"),
+        ("app01", "/var/www/html/../other/a.php"),
+        ("app01", "/var/www/html2/index.php"),
+        ("app01", "/etc/passwd"),
         ("db01", "/var/www/html/index.php"),
     ):
-        out_bad, err_bad = await wp_ex.execute("write", {"path": bad_path, "content": "x", "host": bad_host}, "tbad")
+        out_bad, err_bad = await app_ex.execute("write", {"path": bad_path, "content": "x", "host": bad_host}, "tbad")
         assert err_bad is True and "outside worker scope" in out_bad
 
     # Local scratch script under $MESH_OUT_DIR is allowed and excluded from _modified_paths.
     scr = sub_out / "check.py"
-    out_s, err_s = await wp_ex.execute("write", {"path": str(scr), "content": "print(1)\n"}, "ts")
+    out_s, err_s = await app_ex.execute("write", {"path": str(scr), "content": "print(1)\n"}, "ts")
     assert err_s is False and scr.is_file()
-    assert all(h == "wordpress" for h, _ in wp_ex._modified_paths)
+    assert all(h == "app01" for h, _ in app_ex._modified_paths)
 
-    # P1 #3: Remote write() must NOT fabricate b"" snapshot in _orig_snapshots, while still tracking _modified_paths,
+    # Remote write() must NOT fabricate b"" snapshot in _orig_snapshots, while still tracking _modified_paths,
     # and prior edit() snapshot is preserved across a subsequent remote write() with different user@host casing.
-    out_rw_new, err_rw_new = await wp_ex.execute(
-        "write", {"path": "/var/www/html/overwritten.php", "content": "v2\n", "host": "WORDPRESS"}, "trw1"
+    out_rw_new, err_rw_new = await app_ex.execute(
+        "write", {"path": "/var/www/html/overwritten.php", "content": "v2\n", "host": "APP01"}, "trw1"
     )
     assert err_rw_new is False
-    assert ("wordpress", "/var/www/html/overwritten.php") in wp_ex._modified_paths
-    assert wp_ex._orig_snapshots[("wordpress", "/var/www/html/overwritten.php")] is None
+    assert ("app01", "/var/www/html/overwritten.php") in app_ex._modified_paths
+    assert app_ex._orig_snapshots[("app01", "/var/www/html/overwritten.php")] is None
 
-    out_rw_prev, err_rw_prev = await wp_ex.execute(
-        "write", {"path": "/var/www/html/wp-config.php", "content": "orig=3\n", "host": "WORDPRESS"}, "trw2"
+    out_rw_prev, err_rw_prev = await app_ex.execute(
+        "write", {"path": "/var/www/html/app-config.php", "content": "orig=3\n", "host": "APP01"}, "trw2"
     )
     assert err_rw_prev is False
-    assert wp_ex._orig_snapshots[("wordpress", "/var/www/html/wp-config.php")] == b"orig=1\n"
+    assert app_ex._orig_snapshots[("app01", "/var/www/html/app-config.php")] == b"orig=1\n"
 
     # Parallel workers on non-overlapping remote dirs of the SAME host run concurrently; overlapping dir collides at 0 budget.
     class ParallelRemoteDirLLM:

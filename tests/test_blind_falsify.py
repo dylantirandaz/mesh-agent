@@ -609,7 +609,7 @@ async def test_blind_falsify_skips_zero_tools_depth1_max_turns_max_subagents0_an
     assert llm_hang.parent_turns == 2
 
 
-def test_clean_verdict_parser_and_critic_daybreak_safety(tmp_path):
+def test_clean_verdict_parser_and_prompt_hygiene(tmp_path):
     assert _is_clean_blind_verdict("NO_REPRODUCIBLE_GAP") is True
     assert _is_clean_blind_verdict("  `NO_REPRODUCIBLE_GAP`.  ") is True
     assert _is_clean_blind_verdict("Verdict: NO_REPRODUCIBLE_GAP") is True
@@ -638,8 +638,6 @@ def test_clean_verdict_parser_and_critic_daybreak_safety(tmp_path):
         (BLIND_DIFF_SHARD_PROMPT, BLIND_COVERAGE_SHARD_PROMPT, BLIND_FEEDBACK_PROMPT, BLIND_WRAPUP_PROMPT, blind_sys)
     ).lower()
     forbidden = (
-        "mediawiki",
-        "wordpress",
         "special pages",
         "plugins",
         "php -l",

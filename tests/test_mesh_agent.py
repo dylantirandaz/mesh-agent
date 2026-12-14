@@ -1268,7 +1268,7 @@ def test_zipapp_build_and_cli_version(tmp_path):
         ("openrouter", "qwen/qwen4-max", 180_000),
         ("openrouter", "z-ai/glm-5.4", 180_000),
         ("openai", "o3-mini", 180_000),
-        ("openai", "gpt-6.2-astra", 180_000),
+        ("openai", "gpt-5", 180_000),
         ("openrouter", "moonshotai/kimi-k3.1-pro", 180_000),
         ("openrouter", "x-ai/grok-4.7", 180_000),
         ("google", "gemini-3-pro", 180_000),
@@ -1333,7 +1333,7 @@ async def test_complete_summary_tool_choice_none_and_effort_across_providers(mon
 async def test_openai_prompt_cache_key_gated_on_encrypted_reasoning_and_config(monkeypatch, cfg_extra, expect_key):
     sent = []
     monkeypatch.setattr(ProxyLLM, "_post", lambda self, u, h, b: sent.append(b) or {"status": "completed", "output": []})
-    llm = ProxyLLM({"provider": "openai", "model": "gpt-6.2-astra", "baseUrl": "http://x/v1", "apiKey": "k", **cfg_extra}, tools=MESH_TOOL_DEFS)
+    llm = ProxyLLM({"provider": "openai", "model": "gpt-5", "baseUrl": "http://x/v1", "apiKey": "k", **cfg_extra}, tools=MESH_TOOL_DEFS)
     await llm.complete([{"role": "system", "text": "s"}, {"role": "user", "text": "u"}])
     assert ("prompt_cache_key" in sent[0]) is expect_key
     if expect_key:
@@ -1726,7 +1726,7 @@ def test_trim_tool_outputs_tracks_flag_not_literal_marker_text(tmp_path):
 def test_fork_subagent_inherits_full_effort_and_isolates_state(parent_effort):
     from mesh_agent.tools import SUBAGENT_TOOL_DEFS
 
-    cfg = {"provider": "openai", "model": "gpt-6.2-astra", "baseUrl": "http://x/v1", "apiKey": "k"}
+    cfg = {"provider": "openai", "model": "gpt-5", "baseUrl": "http://x/v1", "apiKey": "k"}
     if parent_effort is not None:
         cfg["effort"] = parent_effort
     parent = ProxyLLM(cfg, tools=MESH_TOOL_DEFS)
@@ -2027,7 +2027,7 @@ def test_system_prompt_exp3_parent_and_readonly_subagent(tmp_path, monkeypatch):
 def test_parent_cancel_propagates_to_forked_subagent_llms():
     from mesh_agent.tools import SUBAGENT_TOOL_DEFS
 
-    parent = ProxyLLM({"provider": "openai", "model": "gpt-6.2-astra", "baseUrl": "http://x/v1", "apiKey": "k", "effort": "high"}, tools=MESH_TOOL_DEFS)
+    parent = ProxyLLM({"provider": "openai", "model": "gpt-5", "baseUrl": "http://x/v1", "apiKey": "k", "effort": "high"}, tools=MESH_TOOL_DEFS)
     child_before = parent.fork_subagent(SUBAGENT_TOOL_DEFS)
     assert child_before._wait_retry(0.0) is False
     parent.cancel()
@@ -2039,8 +2039,8 @@ def test_parent_cancel_propagates_to_forked_subagent_llms():
 # ----- v0.9.0-rc1 tests ---------------------------------------------------------------------
 
 
-def test_version_is_094_rc1():
-    assert __version__ == "0.9.4-rc1"
+def test_version_is_094_rc2():
+    assert __version__ == "0.9.4-rc2"
 
 
 async def test_no_pre_exit_skeptic_on_long_run(tmp_path, monkeypatch):

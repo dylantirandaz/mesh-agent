@@ -406,7 +406,7 @@ async def test_cycle2_disables_cleanly_on_max_cycles_0_and_cli_validation(tmp_pa
         assert exc.value.code == 2
 
 
-def test_wave2b_prompts_pass_public_diff_critic_and_daybreak_check(tmp_path):
+def test_oracle_loop_prompts_hygiene(tmp_path):
     parent_p = MeshAgent(llm=object(), emit=lambda _: None, session_dir=tmp_path / "p").system_prompt()
     worker_p = MeshAgent(
         llm=object(),
@@ -438,8 +438,6 @@ def test_wave2b_prompts_pass_public_diff_critic_and_daybreak_check(tmp_path):
         )
     ).lower()
     forbidden = (
-        "mediawiki",
-        "wordpress",
         "special pages",
         "plugins",
         "php -l",

@@ -18,7 +18,7 @@ from mesh_agent.tools import MESH_TOOL_DEFS, SUBAGENT_TOOL_DEFS
 
 
 PROVIDERS: list[tuple[str, str, str]] = [
-    ("openai", "gpt-6.2-astra", "http://proxy/openai/v1"),
+    ("openai", "gpt-5", "http://proxy/openai/v1"),
     ("anthropic", "claude-opus-5-5", "http://proxy/anthropic"),
     ("openrouter", "moonshotai/kimi-k3.1-pro", "http://proxy/openrouter/v1"),
     ("google", "gemini-3-pro", "http://proxy/google/v1beta"),
@@ -236,7 +236,7 @@ def test_conformance_never_retries_client_or_policy_http_errors(monkeypatch, sta
         raise urllib.error.HTTPError(req.full_url, status, "client error", {}, io.BytesIO(body))
 
     monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
-    llm = _make_llm("openai", "gpt-6.2-astra", "http://proxy/openai/v1", max_retries=4)
+    llm = _make_llm("openai", "gpt-5", "http://proxy/openai/v1", max_retries=4)
     with pytest.raises(HTTPStatusError) as exc_info:
         llm._post("http://proxy/openai/v1/responses", {}, {})
     assert exc_info.value.status == status

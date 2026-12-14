@@ -47,7 +47,7 @@ async def test_v093_rc1_revert_after_cycle1_triggers_cycle2_delta_recheck(tmp_pa
     monkeypatch.delenv("MESH_BLIND_VERIFY", raising=False)
     monkeypatch.setenv("MESH_BLIND_MAX_CYCLES", "2")
 
-    assert __version__ == "0.9.4-rc1"
+    assert __version__ == "0.9.4-rc2"
     target = tmp_path / "handler.py"
     target.write_text("def ok():\n    return 1\n", encoding="utf-8")
 

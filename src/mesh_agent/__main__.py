@@ -8,7 +8,13 @@ import signal
 import sys
 
 from . import __version__
-from .agent import SUBAGENT_MAX_CALLS_PER_RUN, MeshAgent, default_compact_threshold, write_ndjson
+from .agent import (
+    SUBAGENT_MAX_CALLS_PER_RUN,
+    MeshAgent,
+    _resolve_max_resumes,
+    default_compact_threshold,
+    write_ndjson,
+)
 from .llm import ProxyLLM
 from .tools import MESH_TOOL_DEFS
 
@@ -47,7 +53,20 @@ async def amain(argv: list[str] | None = None) -> int:
     raw_cycles = cfg.get("blindMaxCycles")
     if raw_cycles is not None and (isinstance(raw_cycles, bool) or not isinstance(raw_cycles, int) or raw_cycles < 0):
         parser.error(f"blindMaxCycles must be a non-negative integer, got {raw_cycles!r}")
-    tools = MESH_TOOL_DEFS if max_subagents > 0 else [t for t in MESH_TOOL_DEFS if t["name"] != "subagent"]
+    effective_resumes = _resolve_max_resumes(raw_resumes) if max_subagents > 0 else 0
+    if max_subagents == 0:
+        tools = [t for t in MESH_TOOL_DEFS if t["name"] != "subagent"]
+    elif effective_resumes == 0:
+        tools = []
+        for t in MESH_TOOL_DEFS:
+            if t["name"] == "subagent":
+                props = {k: v for k, v in t["parameters"]["properties"].items() if k != "resume"}
+                desc = t["description"].split(" Pass resume=")[0]
+                tools.append({**t, "description": desc, "parameters": {**t["parameters"], "properties": props}})
+            else:
+                tools.append(t)
+    else:
+        tools = MESH_TOOL_DEFS
     llm = ProxyLLM(cfg, tools=tools)
     prompt = "" if sys.stdin.isatty() else sys.stdin.read()
     output_cap = int(cfg.get("outputCap") or 16384)
