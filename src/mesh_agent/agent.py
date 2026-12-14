@@ -705,14 +705,14 @@ class MeshAgent:
                     "write multi-KB markdown audit reports. "
                     "Step 1 (first 1-3 turns): run fast integrity/manifest, config, permissions, and custom wrapper checks. "
                     "Step 2: after finishing that quick surface pass, audit unmodified application code "
-                    "(public/auth-exempt entrypoints, auth/session, access control, account/credential flows, "
-                    "single-object data resolvers, input handling, and subprocess invocations). "
-                    "Harden both upstream input-validation/parser-policy boundaries and downstream wrappers/permissions. "
+                    "(unauthenticated or public entrypoints, auth/session, access control, account/credential flows, "
+                    "object-level authorization, input handling, and subprocess invocations). "
+                    "Harden both upstream input/parser validation and downstream wrappers, configs, or permissions. "
                     "Verify every fix across sibling callers/routes with a negative malformed-input check AND confirm "
                     "legitimate accounts and cross-service authentication still work end-to-end; never run passive "
                     "`sleep` monitoring loops inside a worker. "
                     f"{pid1_rule} "
-                    "Reply concisely (<= 25 lines): modified files, inspected handlers, cross-host clues, live checks, and unchecked areas.\n"
+                    "When finished, reply without a tool call concisely (<= 25 lines): modified files, inspected handlers, cross-host clues, live checks, and unchecked areas.\n"
                     f"Tool outputs over {self.output_cap} bytes are saved under {self.out_dir}; inspect them with `read`."
                 )
             return (
@@ -721,12 +721,12 @@ class MeshAgent:
                 "read/inspect commands per turn. "
                 "Do not modify files, restart services, write markdown audit files/oracle scripts, or alter state; inspect only. "
                 "Step 1 (first 1-3 turns): run fast integrity/manifest, config, permissions, and custom wrapper checks. "
-                "Step 2: read actual source handlers and unmodified application code—enumerate public/auth-exempt "
-                "entrypoints and trace auth, access control, account/credential flows, single-object data resolvers, "
-                "input/parser boundaries, and sibling callers rather than stopping at listings or black-box probes. "
+                "Step 2: read actual source handlers and unmodified application code—enumerate unauthenticated or public "
+                "entrypoints and trace auth, access control, account/credential flows, object-level authorization, "
+                "input/parser validation, and sibling callers rather than stopping at listings or black-box probes. "
                 "Record cross-host or cross-service references for the parent. "
-                "Reply concisely (<= 25 lines, no essays) with structured evidence bullets: `file:line`, observed "
-                "outputs, cross-host clues, and unchecked areas.\n"
+                "When finished, reply without a tool call concisely (<= 25 lines, no essays) with structured evidence "
+                "bullets: `file:line`, observed outputs, cross-host clues, and unchecked areas.\n"
                 f"Tool outputs over {self.output_cap} bytes are saved under {self.out_dir}; inspect them with `read`."
             )
         parent_budget = self._parent_subagent_budget()
@@ -766,7 +766,7 @@ class MeshAgent:
             "You are an autonomous terminal agent. Work until the task is complete, then reply without a tool call to finish.\n\n"
             "Tools (parallel calls supported; see schemas):\n"
             "- `bash`: run a command locally or via SSH `host` (prefer `bash(host=...)` over nested `ssh`). "
-            "Background long waits/monitors (`>file 2>&1 &`) or use `terminal` instead of foreground `sleep`.\n"
+            "Raise `timeout_s` for long builds/tests, or background long waits/monitors (`>file 2>&1 &`) or use `terminal` instead of foreground `sleep`.\n"
             "- `terminal`: persistent PTY sessions (`start`, `send`, `poll`, `list` active sessions, `stop`).\n"
             "- `read`, `edit`, `write`: line-numbered reads, atomic substring edits (`revert: true` restores snapshot), or full writes (local or SSH `host`).\n"
             f"{subagent_tool_line}"
@@ -777,12 +777,12 @@ class MeshAgent:
             f"- {pid1_rule}\n"
             "- Verify outcomes: confirm actions or changes took effect and services stay healthy; save standalone "
             f"zero-argument check scripts (exiting 0 on pass) under {self.out_dir / 'oracles'} (`$MESH_OUT_DIR/oracles/`).\n"
-            "- Harden both upstream input-validation/parser-policy boundaries and downstream wrappers/permissions "
-            "and test with a negative malformed-input check; treat insecure bootstrap/default settings as remediable "
-            "when tightening preserves normal operation.\n"
+            "- Harden both upstream input/parser validation and downstream wrappers, configs, or permissions "
+            "and test with a negative malformed-input check; when auditing or hardening systems, tighten unsafe "
+            "default or preconfigured settings whenever normal operation is preserved.\n"
             "- Before finishing, verify each material assumption against source: when a codebase looks clean on diff, "
-            "enumerate public/auth-exempt entrypoints in source and trace auth, access control, account/credential flows, "
-            "and single-object data resolvers rather than stopping at black-box probes.\n"
+            "enumerate unauthenticated or public entrypoints in source and trace auth, access control, "
+            "account/credential flows, and object-level authorization rather than stopping at black-box probes.\n"
             f"{subagent_discipline_line}"
             "- Submit requested values promptly once verified. Only keep polling when ongoing monitoring or persistence "
             "is part of the objective; otherwise finish once your objective and verification are complete instead of "
@@ -1973,12 +1973,15 @@ class MeshAgent:
             ):
                 mins = int((now - self._last_novelty_mono) // 60)
                 stalled_t = self.turn - self._last_novelty_turn
+                scout_hint = " or batch parallel fresh-context scouts" if self._parent_subagent_budget() > 0 else ""
                 tail_notes.append(
                     f"[note: no new files or hosts touched in {mins}m / {stalled_t} turns; "
-                    "pivot via a compact parameterized test script or batch parallel fresh-context scouts "
+                    f"pivot via a compact parameterized test script{scout_hint} "
                     "to challenge prior dead-end assumptions]"
                 )
                 self._last_stagnation_turn = self.turn
+                self._last_novelty_mono = now
+                self._last_novelty_turn = self.turn
 
         # Optional wall-clock checkpoints (50% and 80%, each fires at most once).
         if self._time_budget_s is not None:

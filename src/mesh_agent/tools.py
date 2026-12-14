@@ -53,7 +53,7 @@ _SYNTAX_CHECK_TIMEOUT_S = 0.2
 _REMOTE_SYNTAX_MARKER = "__MESH_SYNTAX__:"
 _SLEEP_CMD_RE = re.compile(r"(?:^|[\s;|&(])sleep\s+\d", re.IGNORECASE)
 _LONG_SLEEP_MAX_S = 90.0
-_SLEEP_DUR_RE = re.compile(r"^(?:\d+(?:\.\d*)?|\.\d+)([smhdSMHD])?$")
+_SLEEP_DUR_RE = re.compile(r"^[+]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?([smhd])?$", re.IGNORECASE)
 _ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 _PID1_SAFE_SIGNALS = frozenset({"0", "1", "HUP", "SIGHUP", "USR1", "SIGUSR1", "USR2", "SIGUSR2"})
 _KNOWN_SIGNAL_NAMES = frozenset(
@@ -203,7 +203,7 @@ MESH_TOOL_DEFS: list[dict[str, Any]] = [
         "description": (
             "Launch a fresh-context subagent (or resume a previous one). Calls block synchronously until "
             "completion: batch parallel subagent calls (or subagent + bash/terminal) in ONE turn, and list "
-            "already-exhausted surfaces to skip. Use mode='inspect' (default, read-only bash/read, 25 turns) "
+            "already-exhausted surfaces to skip. Use mode='inspect' (default, read-only bash/read, 35 turns) "
             "as the primary Wave-1 parallel discovery mode across independent hosts or subsystems so the parent "
             "can synthesize cross-host clues centrally. Use mode='worker' with a non-overlapping scope (SSH host "
             "or local directory; grants bash, read, edit, write, terminal; 35 turns) only for targeted multi-file "
@@ -530,7 +530,9 @@ def _iter_shell_commands_ex(script: str) -> tuple[list[tuple[list[str], bool]], 
     in_tok = False
     pending_heredocs: list[tuple[str, bool]] = []
     list_start = 0
-    group_stack: list[int] = []
+    group_stack: list[tuple[str, int]] = []
+    _openers = {"{": "}", "while": "done", "until": "done", "for": "done", "if": "fi", "case": "esac"}
+    _closers = frozenset(_openers.values())
     n = len(script)
     i = 0
 
@@ -540,11 +542,11 @@ def _iter_shell_commands_ex(script: str) -> tuple[list[tuple[list[str], bool]], 
             tok = "".join(cur_tok)
             cur_tok.clear()
             in_tok = False
-            if not cur_cmd and tok in ("{", "while", "until", "for", "if", "case"):
-                group_stack.append(len(cmds))
-            elif not cur_cmd and tok in ("}", "done", "fi", "esac"):
-                if group_stack:
-                    list_start = group_stack.pop()
+            if not cur_cmd and tok in _openers:
+                group_stack.append((_openers[tok], list_start))
+            elif not cur_cmd and tok in _closers:
+                if group_stack and group_stack[-1][0] == tok:
+                    _, list_start = group_stack.pop()
                 return
             cur_cmd.append(tok)
 
@@ -614,12 +616,12 @@ def _iter_shell_commands_ex(script: str) -> tuple[list[tuple[list[str], bool]], 
                 continue
             flush_cmd()
             if ch == "(":
-                group_stack.append(len(cmds))
+                group_stack.append((")", list_start))
                 list_start = len(cmds)
                 i += 1
             elif ch == ")":
-                if group_stack:
-                    list_start = group_stack.pop()
+                if group_stack and group_stack[-1][0] == ")":
+                    _, list_start = group_stack.pop()
                 i += 1
             elif ch == "&" and not (i + 1 < n and script[i + 1] == "&"):
                 mark_bg(list_start)
@@ -785,7 +787,7 @@ def _iter_shell_commands(script: str) -> tuple[list[list[str]], list[str]]:
     return [toks for toks, _ in cmds], [inner for inner, _ in subshells]
 
 
-def _unwrap_shell_command(tokens: list[str]) -> list[str]:
+def _unwrap_shell_command(tokens: list[str], *, timeout_caps: list[float] | None = None) -> list[str]:
     """Strip leading shell keywords, VAR=val assignments, and transparent command runners."""
     i = 0
     n = len(tokens)
@@ -862,15 +864,24 @@ def _unwrap_shell_command(tokens: list[str]) -> list[str]:
             continue
         if base == "timeout":
             i += 1
+            dur_arg: str | None = None
             while i < n and tokens[i].startswith("-") and tokens[i] != "-":
                 arg = tokens[i]
                 i += 1
                 if arg == "--":
                     break
-                if arg in ("-k", "-s", "--kill-after", "--signal"):
+                if arg in ("-t",) and i < n:
+                    dur_arg = tokens[i]
                     i += 1
-            if i < n:
+                elif arg in ("-k", "-s", "--kill-after", "--signal"):
+                    i += 1
+            if dur_arg is None and i < n:
+                dur_arg = tokens[i]
                 i += 1  # duration positional arg
+            if timeout_caps is not None and dur_arg is not None:
+                parsed_cap = _parse_sleep_seconds(["sleep", dur_arg])
+                if parsed_cap is not None:
+                    timeout_caps.append(parsed_cap)
             continue
         if base in ("nice", "ionice"):
             i += 1
@@ -1070,7 +1081,10 @@ def _check_long_sleep_guard(command: str, *, _depth: int = 0) -> str | None:
     for raw_tokens, is_bg in cmds:
         if is_bg:
             continue
-        tokens = _unwrap_shell_command(raw_tokens)
+        caps: list[float] = []
+        tokens = _unwrap_shell_command(raw_tokens, timeout_caps=caps)
+        if any(0.0 < c <= _LONG_SLEEP_MAX_S for c in caps):
+            continue
         if not tokens:
             continue
         base = posixpath.basename(tokens[0])
@@ -2743,10 +2757,12 @@ class ToolExecutor:
                     self._recent_bash.clear()
                 return out, is_err
             if name == "bash":
-                allow_pid1 = args.get("allow_pid1", False)
+                raw_pid1 = args.get("allow_pid1")
+                allow_pid1 = False if raw_pid1 is None else raw_pid1
                 if not isinstance(allow_pid1, bool):
                     return f"error: allow_pid1 must be a boolean, got {allow_pid1!r}", True
-                allow_long_sleep = args.get("allow_long_sleep", False)
+                raw_sleep = args.get("allow_long_sleep")
+                allow_long_sleep = False if raw_sleep is None else raw_sleep
                 if not isinstance(allow_long_sleep, bool):
                     return f"error: allow_long_sleep must be a boolean, got {allow_long_sleep!r}", True
                 return await self.exec_bash(
