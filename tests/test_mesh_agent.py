@@ -1270,17 +1270,17 @@ def test_zipapp_build_and_cli_version(tmp_path):
     "provider,model,expected",
     [
         ("tinker", "thinkingmachines/Inkling-2-Small", 50_000),
-        ("openrouter", "deepseek/deepseek-v4.1-flash-1017", 180_000),
-        ("openrouter", "vendor/ergo-1.0", 180_000),
-        ("anthropic", "claude-opus-5-5", 180_000),
-        ("openrouter", "anthropic/claude-sonnet-4", 180_000),
-        ("openrouter", "qwen/qwen4-max", 180_000),
-        ("openrouter", "z-ai/glm-5.4", 180_000),
-        ("openai", "o3-mini", 180_000),
-        ("openai", "gpt-5", 180_000),
-        ("openrouter", "moonshotai/kimi-k3.1-pro", 180_000),
-        ("openrouter", "x-ai/grok-4.7", 180_000),
-        ("google", "gemini-3-pro", 180_000),
+        ("openrouter", "deepseek/deepseek-v4.1-flash-1017", 300_000),
+        ("openrouter", "vendor/ergo-1.0", 300_000),
+        ("anthropic", "claude-opus-5-5", 300_000),
+        ("openrouter", "anthropic/claude-sonnet-4", 300_000),
+        ("openrouter", "qwen/qwen4-max", 300_000),
+        ("openrouter", "z-ai/glm-5.4", 300_000),
+        ("openai", "o3-mini", 300_000),
+        ("openai", "gpt-5", 300_000),
+        ("openrouter", "moonshotai/kimi-k3.1-pro", 300_000),
+        ("openrouter", "x-ai/grok-4.7", 300_000),
+        ("google", "gemini-3-pro", 300_000),
     ],
 )
 def test_default_compact_threshold_provider_default(provider, model, expected):
@@ -2047,7 +2047,7 @@ def test_parent_cancel_propagates_to_forked_subagent_llms():
 
 
 def test_version_is_097_rc2():
-    assert __version__ == "0.9.7-rc2"
+    assert __version__ == "0.9.8-rc1"
 
 
 async def test_no_pre_exit_skeptic_on_long_run(tmp_path, monkeypatch):

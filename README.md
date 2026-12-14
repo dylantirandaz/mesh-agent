@@ -27,7 +27,7 @@ Optional keys:
 | `effort` | provider default | Reasoning effort (`off`, `minimal`, `low`, `medium`, `high`, ...). |
 | `maxTokens` | provider default | Output token limit per model response. |
 | `outputCap` | `16384` | Bytes of tool output kept inline; larger outputs are saved under `<session-dir>/outputs`. |
-| `compactThresholdTok` | `180000` (`50000` for `tinker`) | Context size in tokens that triggers compaction. |
+| `compactThresholdTok` | `300000` (`50000` for `tinker`) | Context size in tokens that triggers compaction (`>= 10000`; overrides `MESH_COMPACT_THRESHOLD_TOK`; auto-clamps downward on context overflow). |
 | `maxTurns` | unlimited | Positive integer turn limit; omitted or `0` means no limit. Negative values are rejected. |
 | `requestTimeout` | `900` | Seconds to wait for each model HTTP request (slow high-reasoning calls need headroom). |
 | `encryptedReasoning` | `true` | `openai` only: request `reasoning.encrypted_content`. Set `false` for Responses-compatible endpoints that reject it; raw output items are still replayed. |

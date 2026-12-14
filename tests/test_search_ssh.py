@@ -29,7 +29,7 @@ from mesh_agent.tools import (
 
 
 def test_search_pruned_schemas_and_prompt_hygiene(tmp_path):
-    assert __version__ == "0.9.7-rc2"
+    assert __version__ == "0.9.8-rc1"
     names = [t["name"] for t in MESH_TOOL_DEFS]
     assert names == ["bash", "read", "edit", "write", "terminal", "subagent"]
     assert SUBAGENT_ALLOWED_TOOLS == frozenset({"bash", "read"})

@@ -432,7 +432,29 @@ def _strip_turn_blocks(
 
 def default_compact_threshold(provider: str, model: str = "") -> int:
     """Return the default proactive compaction threshold in tokens."""
-    return 50_000 if (provider or "").strip().lower() == "tinker" else 180_000
+    return 50_000 if (provider or "").strip().lower() == "tinker" else 300_000
+
+
+def _estimate_history_tokens(history: list[dict[str, Any]]) -> int:
+    """Estimate history tokens (~4 chars/token) when provider usage is unavailable on overflow."""
+    chars = 0
+    for m in history:
+        text = m.get("text")
+        if isinstance(text, str):
+            chars += len(text)
+        reasoning = m.get("reasoning")
+        if isinstance(reasoning, str):
+            chars += len(reasoning)
+        for tc in m.get("tool_calls") or ():
+            chars += len(str(tc.get("name") or ""))
+            args = tc.get("arguments")
+            if args is not None:
+                chars += len(args) if isinstance(args, str) else len(json.dumps(args, ensure_ascii=False, default=str))
+        for res in m.get("results") or ():
+            content = res.get("content")
+            if isinstance(content, str):
+                chars += len(content)
+    return max(1, chars // 4)
 
 
 def _has_real_usage(resp: dict[str, Any]) -> bool:
@@ -518,7 +540,7 @@ class MeshAgent:
         llm: Any,
         emit: Callable[[dict[str, Any]], None] = write_ndjson,
         output_cap: int = 16384,
-        compact_threshold_tok: int = 180_000,
+        compact_threshold_tok: int = 300_000,
         session_dir: Path | None = None,
         session_file: Path | None = None,
         out_dir: Path | None = None,
@@ -1066,6 +1088,13 @@ class MeshAgent:
         ):
             return history
 
+        if force:
+            observed_ctx = self.last_ctx_tok if self.last_ctx_tok > 0 else _estimate_history_tokens(history)
+            self.compact_threshold_tok = min(
+                self.compact_threshold_tok,
+                max(50_000, int(0.80 * observed_ctx)),
+            )
+
         view, trimmed = self._trim_tool_outputs(history) if force else (history, [])
         if force:
             view = strip_openai_items(view)  # trimmed tool outputs change the replay prefix
@@ -1090,6 +1119,7 @@ class MeshAgent:
             "type": "compaction",
             "turn": self.turn,
             "ctx_tokens": self.last_ctx_tok,
+            "compact_threshold_tok": self.compact_threshold_tok,
             "method": method,
             "forced": force,
             "entries": trimmed,
@@ -1258,6 +1288,7 @@ class MeshAgent:
                     if stop_event.is_set():
                         raise asyncio.CancelledError
                     try:
+                        sub.compact_threshold_tok = min(sub.compact_threshold_tok, self.compact_threshold_tok)
                         ok = await sub.resume(raw_prompt, stop_event, max_turns=mt)
                     except asyncio.CancelledError:
                         raise
@@ -1271,6 +1302,7 @@ class MeshAgent:
                         mod_note = self._format_worker_modified(mode, sub)
                         return f"{header}\n{body}{mod_note}{footer}", True
                     finally:
+                        self.compact_threshold_tok = min(self.compact_threshold_tok, sub.compact_threshold_tok)
                         self.tools.merge_tracking_from(sub.tools)
                         if mode == "worker":
                             w_root = os.path.realpath(str(sub.out_dir / "oracles"))
@@ -1402,6 +1434,7 @@ class MeshAgent:
                     mod_note = self._format_worker_modified(mode, sub)
                     return f"{header}\n{body}{mod_note}{footer}", True
                 finally:
+                    self.compact_threshold_tok = min(self.compact_threshold_tok, sub.compact_threshold_tok)
                     self.tools.merge_tracking_from(sub.tools)
                     if mode == "worker":
                         w_root = os.path.realpath(str(sub.out_dir / "oracles"))
@@ -1573,6 +1606,8 @@ class MeshAgent:
                 raise
             except Exception:
                 return shard_id, None
+            finally:
+                self.compact_threshold_tok = min(self.compact_threshold_tok, sub.compact_threshold_tok)
             if stop_event.is_set():
                 raise asyncio.CancelledError
             if not ok:

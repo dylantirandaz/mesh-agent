@@ -4,6 +4,7 @@ import argparse
 import asyncio
 import json
 import math
+import os
 from pathlib import Path
 import signal
 import sys
@@ -69,6 +70,11 @@ async def amain(argv: list[str] | None = None) -> int:
     raw_cycles = cfg.get("blindMaxCycles")
     if raw_cycles is not None and (isinstance(raw_cycles, bool) or not isinstance(raw_cycles, int) or raw_cycles < 0):
         parser.error(f"blindMaxCycles must be a non-negative integer, got {raw_cycles!r}")
+    raw_compact = cfg.get("compactThresholdTok")
+    if raw_compact is not None and (
+        isinstance(raw_compact, bool) or not isinstance(raw_compact, int) or raw_compact < 10_000
+    ):
+        parser.error(f"compactThresholdTok must be an integer >= 10000, got {raw_compact!r}")
     effective_resumes = _resolve_max_resumes(raw_resumes) if max_subagents > 0 else 0
     if max_subagents == 0:
         tools = [t for t in MESH_TOOL_DEFS if t["name"] != "subagent"]
@@ -92,7 +98,18 @@ async def amain(argv: list[str] | None = None) -> int:
     prompt = "" if sys.stdin.isatty() else sys.stdin.read()
     output_cap = int(cfg.get("outputCap") or 16384)
     default_compact = default_compact_threshold(str(cfg.get("provider") or ""), str(cfg.get("model") or ""))
-    compact_threshold_tok = int(cfg.get("compactThresholdTok") or default_compact)
+    if raw_compact is not None:
+        compact_threshold_tok = raw_compact
+    else:
+        compact_threshold_tok = default_compact
+        raw_env_compact = (os.environ.get("MESH_COMPACT_THRESHOLD_TOK") or "").strip()
+        if raw_env_compact:
+            try:
+                env_compact = int(raw_env_compact)
+                if env_compact >= 10_000:
+                    compact_threshold_tok = env_compact
+            except ValueError:
+                pass
     session_dir = Path(args.session_dir) if args.session_dir else None
 
     stop_event = asyncio.Event()
