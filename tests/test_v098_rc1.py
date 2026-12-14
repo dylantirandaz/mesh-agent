@@ -13,7 +13,8 @@ import pytest
 from mesh_agent import __version__
 import mesh_agent.__main__ as main_mod
 from mesh_agent.agent import MeshAgent, _estimate_history_tokens, default_compact_threshold
-from mesh_agent.llm import HTTPStatusError
+from mesh_agent.llm import HTTPStatusError, OPENROUTER_DEFAULT_MAX_TOKENS, ProxyLLM, parse_tool_args
+from mesh_agent.tools import MESH_TOOL_DEFS
 
 
 def _reply(
@@ -43,7 +44,7 @@ def _reply(
 
 
 def test_v098_version_and_defaults(tmp_path):
-    assert __version__ == "0.9.8-rc2"
+    assert __version__ == "0.9.8-rc3"
     assert default_compact_threshold("tinker", "any/model") == 50_000
     assert default_compact_threshold("TINKER", "") == 50_000
     for provider in ("openrouter", "openai", "anthropic", "google", ""):
@@ -410,3 +411,106 @@ async def test_subagent_and_parent_sync_clamped_compact_threshold(tmp_path, monk
     # Resuming s2 after parent clamped to 90_000 synced s2 down to 90_000!
     assert observed["after_resume_s2_sub"] == 90_000
     assert agent.compact_threshold_tok == 90_000
+
+
+async def test_openrouter_default_max_tokens_and_explicit_override(monkeypatch):
+    seen_bodies: list[dict[str, Any]] = []
+
+    def fake_post(self, url, headers, body):
+        seen_bodies.append(dict(body))
+        return {
+            "choices": [{"finish_reason": "stop", "message": {"content": "ok"}}],
+            "usage": {"prompt_tokens": 100, "completion_tokens": 10, "cost": 0.001},
+        }
+
+    monkeypatch.setattr(ProxyLLM, "_post", fake_post)
+    history = [{"role": "system", "text": "s"}, {"role": "user", "text": "u"}]
+
+    base_cfg = {
+        "provider": "openrouter",
+        "model": "vendor/model",
+        "baseUrl": "https://example.invalid/openrouter/v1",
+        "apiKey": "k",
+        "effort": "high",
+    }
+    llm = ProxyLLM(base_cfg, tools=MESH_TOOL_DEFS)
+    await llm.complete(history)
+    await llm.complete_summary(history)
+    await llm.complete_summary(history, force_no_tools=True)
+    sub = llm.fork_subagent(MESH_TOOL_DEFS[:2])
+    await sub.complete(history)
+
+    assert len(seen_bodies) == 4
+    assert all(b["max_tokens"] == OPENROUTER_DEFAULT_MAX_TOKENS == 24_576 for b in seen_bodies)
+    assert seen_bodies[0]["reasoning"] == {"effort": "high"}
+    assert seen_bodies[1]["reasoning"] == {"effort": "high"}
+    assert "tool_choice" not in seen_bodies[1]
+    assert seen_bodies[2]["reasoning"] == {"effort": "low"}
+    assert seen_bodies[2]["tool_choice"] == "none"
+
+    # Explicit cfg["maxTokens"] overrides the OpenRouter default (both smaller and larger).
+    for custom in (8192, 65536):
+        seen_bodies.clear()
+        llm_custom = ProxyLLM({**base_cfg, "maxTokens": custom}, tools=MESH_TOOL_DEFS)
+        await llm_custom.complete(history)
+        await llm_custom.complete_summary(history)
+        assert [b["max_tokens"] for b in seen_bodies] == [custom, custom]
+
+
+def test_parse_tool_args_oversized_malformed_recovery_hint():
+    # Small malformed JSON keeps exact original error message (no oversized hint).
+    small_bad = '{"command": "echo ' + ("x" * 100)
+    small_res = parse_tool_args(small_bad)
+    assert small_res == {"_parse_error": f"invalid JSON tool arguments: {small_bad[:200]}"}
+    assert "oversized payload" not in small_res["_parse_error"]
+
+    # Valid large JSON >= 8192 chars parses normally without error.
+    large_valid = json.dumps({"path": "/tmp/a.txt", "content": "A" * 10_000})
+    assert len(large_valid) >= 8_192
+    assert parse_tool_args(large_valid) == {"path": "/tmp/a.txt", "content": "A" * 10_000}
+
+    # Oversized malformed JSON >= 8192 chars includes recovery hint + char count.
+    large_bad = '{"command": "echo ' + ("z" * 12_000)
+    large_res = parse_tool_args(large_bad)
+    err = large_res["_parse_error"]
+    assert err.startswith("invalid JSON tool arguments: ")
+    assert f"oversized payload ({len(large_bad)} chars)" in err
+    assert "heredoc/chunks" in err
+    assert len(err) < 500  # bounded so history never stores the giant garbage blob
+
+    # Giant whitespace runaway >= 8192 chars also triggers the oversized recovery hint.
+    ws_bad = "\n" * 9_000
+    ws_res = parse_tool_args(ws_bad)
+    assert "oversized payload (9000 chars)" in ws_res["_parse_error"]
+
+
+async def test_agent_delivers_oversized_parse_error_hint_to_model(tmp_path, monkeypatch):
+    monkeypatch.setenv("MESH_BLIND_FALSIFY", "0")
+    raw_bad = '{"command": "' + ("Q" * 10_000)
+    seen_histories: list[list[dict[str, Any]]] = []
+    calls = 0
+
+    class RecoveryLLM:
+        async def complete(self, history):
+            nonlocal calls
+            calls += 1
+            seen_histories.append(json.loads(json.dumps(history)))
+            if calls == 1:
+                return _reply(
+                    None,
+                    [
+                        {"id": "tc_bash", "name": "bash", "arguments": parse_tool_args(raw_bad)},
+                        {"id": "tc_sub", "name": "subagent", "arguments": parse_tool_args(raw_bad)},
+                    ],
+                )
+            return _reply("recovered cleanly")
+
+    agent = MeshAgent(llm=RecoveryLLM(), emit=lambda _: None, session_dir=tmp_path / "s")
+    assert await agent.run("run tool", asyncio.Event()) is True
+    assert calls == 2
+    results = seen_histories[1][-1]["results"]
+    assert len(results) == 2
+    for res in results:
+        assert res["is_error"] is True
+        assert f"oversized payload ({len(raw_bad)} chars)" in res["content"]
+        assert "heredoc/chunks" in res["content"]

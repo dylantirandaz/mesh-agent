@@ -212,7 +212,7 @@ async def test_stagnation_ignores_notes_md_triggers_at_10_turns_and_logs_runtime
 
 
 async def test_v097_constants_10kb_return_cap_and_compressed_prompts(tmp_path):
-    assert __version__ == "0.9.8-rc2"
+    assert __version__ == "0.9.8-rc3"
     assert SUBAGENT_DEFAULT_MAX_TURNS == 35
     assert SUBAGENT_RETURN_CAP == 10240
 

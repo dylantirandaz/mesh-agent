@@ -17,6 +17,8 @@ from typing import Any
 
 
 _TRAIL_RE = re.compile(r",\s*([}\]])")
+OPENROUTER_DEFAULT_MAX_TOKENS = 24_576
+_OVERSIZED_TOOL_ARGS_CHARS = 8_192
 _RETRYABLE_HTTP = {408, 429, 500, 502, 503, 504, 520, 521, 522, 523, 524, 529}
 _RETRYABLE_ANTHROPIC_ERRORS = frozenset({"overloaded_error", "rate_limit_error", "api_error"})
 _REFUSAL_MARKERS = (
@@ -187,7 +189,8 @@ def build_usage(
 def parse_tool_args(raw: Any) -> dict[str, Any]:
     if isinstance(raw, dict):
         return raw
-    text = str(raw or "{}").strip()
+    raw_str = str(raw or "{}")
+    text = raw_str.strip()
     s, e = text.find("{"), text.rfind("}")
     candidates = [text]
     if s != -1 and e > s:
@@ -200,6 +203,15 @@ def parse_tool_args(raw: Any) -> dict[str, Any]:
                     return obj
             except ValueError:
                 pass
+    raw_len = len(raw_str)
+    if raw_len >= _OVERSIZED_TOOL_ARGS_CHARS:
+        return {
+            "_parse_error": (
+                f"invalid JSON tool arguments: {text[:200]}\n"
+                f"[tool-call JSON parse error on oversized payload ({raw_len} chars): "
+                "do not repeat or embed giant blobs in JSON arguments; emit a short valid call or write via heredoc/chunks]"
+            )
+        }
     return {"_parse_error": f"invalid JSON tool arguments: {text[:200]}"}
 
 
@@ -444,8 +456,7 @@ class ProxyLLM:
         }
         if tool_choice == "none" and tools_payload:
             body["tool_choice"] = "none"
-        if self.max_tokens is not None:
-            body["max_tokens"] = self.max_tokens
+        body["max_tokens"] = self.max_tokens if self.max_tokens is not None else OPENROUTER_DEFAULT_MAX_TOKENS
         if effort == "off":
             body["reasoning"] = {"enabled": False}
         elif effort is not None:

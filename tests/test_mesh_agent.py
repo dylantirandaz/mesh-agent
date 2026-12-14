@@ -246,7 +246,7 @@ async def test_openai_and_openrouter_detect_output_cutoffs(monkeypatch):
 
     def fake_or(self, url, headers, body):
         assert body["reasoning"] == {"enabled": False}
-        assert "max_tokens" not in body
+        assert body["max_tokens"] == 24_576
         return {
             "choices": [{"finish_reason": "length", "message": {"content": "cut"}}],
             "usage": {"prompt_tokens": 20, "completion_tokens": 100, "cost": 0.005},
@@ -2046,8 +2046,8 @@ def test_parent_cancel_propagates_to_forked_subagent_llms():
 # ----- v0.9.0-rc1 tests ---------------------------------------------------------------------
 
 
-def test_version_is_098_rc2():
-    assert __version__ == "0.9.8-rc2"
+def test_version_is_098_rc3():
+    assert __version__ == "0.9.8-rc3"
 
 
 async def test_no_pre_exit_skeptic_on_long_run(tmp_path, monkeypatch):
