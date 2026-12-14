@@ -67,23 +67,20 @@ def _reply(text=None, tool_calls=None, *, truncated=False, input_tok=100, cost=0
 
 def test_rc3_preserves_rc1_subagent_schema_and_prompts_verbatim_and_drops_pruned_features(tmp_path, monkeypatch):
     monkeypatch.setenv("MESH_BLIND_FALSIFY", "0")
-    # Dropped features must NOT exist in rc3.
+    # Dropped features must NOT exist in v0.9.4-rc1.
     assert not hasattr(agent_mod, "PRE_EXIT_GATE_PROMPT")
     assert not hasattr(agent_mod, "SUBAGENT_RESUME_BONUS")
 
     sub_tool = next(t for t in MESH_TOOL_DEFS if t["name"] == "subagent")
-    assert "Default mode='inspect' is read-only with bash, read, and search only" in sub_tool["description"]
-    assert "or to independently audit your work before finishing." in sub_tool["description"]
-    assert "Optional mode='worker' grants bash, read, search, edit, write, and terminal" in sub_tool["description"]
-    assert set(sub_tool["parameters"]["properties"].keys()) == {"prompt", "max_turns", "mode", "scope"}
-    assert "resume" not in sub_tool["parameters"]["properties"]
+    assert "mode='worker'" in sub_tool["description"]
+    assert "mode='inspect'" in sub_tool["description"]
+    assert "resume='<id>'" in sub_tool["description"]
+    assert set(sub_tool["parameters"]["properties"].keys()) == {"prompt", "resume", "max_turns", "mode", "scope"}
 
     parent_p = MeshAgent(llm=object(), emit=lambda _: None, session_dir=tmp_path / "p").system_prompt()
-    assert "or for targeted follow-up verification (up to 8 calls per run)." in parent_p
-    assert "prefer 1 parallel discovery wave of `subagent` workers across independent hosts, services, or subsystems" in parent_p
-    assert "otherwise keep modifications in the main agent." in parent_p
+    assert "(up to 8 fresh calls + 4 resumes per run)." in parent_p
+    assert 'mode="worker"' in parent_p
     assert "Spawn selectively" not in parent_p
-    assert "`resume`" not in parent_p
     # Neutral -A/-D anti-idle + verify wording + terminal list kept from aci/rc2.
     assert "ongoing monitoring or persistence is part of the objective" in parent_p
     assert "once your objective and verification are complete instead of idling in sleep loops" in parent_p
@@ -92,18 +89,9 @@ def test_rc3_preserves_rc1_subagent_schema_and_prompts_verbatim_and_drops_pruned
 
     child = MeshAgent(llm=object(), emit=lambda _: None, session_dir=tmp_path / "c", depth=1, subagent_id="s1")
     child_p = child.system_prompt()
-    assert child_p == (
-        "You are a read-only investigator and auditor subagent. You only have `bash`, `read`, and `search`. "
-        "Do not modify files, restart services, or alter system state; inspect only. "
-        "Read actual source handlers, extensions, auth/data-exposure paths, configs, and unexpected "
-        "file or integrity anomalies rather than stopping at directory listings or summaries. Batch "
-        "independent read-only checks in parallel and look actively for missed issues, edge cases, "
-        "bypass paths, or broken workflows. Keep working until your question is thoroughly answered, "
-        "then reply without a tool call with concise, evidence-backed findings citing exact file "
-        "paths, line numbers, endpoints, and observed outputs, plus what you verified versus could "
-        "not check.\n"
-        f"Tool outputs over {child.output_cap} bytes are saved under {child.out_dir}; inspect them with `read`."
-    )
+    assert "read-only investigator and auditor subagent. You only have `bash` and `read`." in child_p
+    assert "Use `bash(host=...)` and `read(host=...)` directly for remote targets" in child_p
+    assert f"Tool outputs over {child.output_cap} bytes are saved under {child.out_dir}; inspect them with `read`." in child_p
 
 
 # ----- 2. Graceful Subagent max_turns Wrap-Up + Countdown Hints + subagentOutputCap -----

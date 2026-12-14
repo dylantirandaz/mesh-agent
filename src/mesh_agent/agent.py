@@ -15,6 +15,7 @@ import zlib
 from typing import Any, Callable, TextIO
 
 from .llm import HTTPStatusError, is_context_overflow_text
+from .local_files import local_change_sets
 from .tools import (
     SUBAGENT_ALLOWED_TOOLS,
     SUBAGENT_TOOL_DEFS,
@@ -36,6 +37,8 @@ DIGEST_ACTION_CHARS = 6000
 _SPILLED_RE = re.compile(r"\.\.\. \[spilled \d+ bytes / \d+ lines to ([^\]]+)\] \.\.\.")
 SUBAGENT_MAX_CONCURRENCY = 6
 SUBAGENT_MAX_CALLS_PER_RUN = 8
+SUBAGENT_DEFAULT_MAX_RESUMES = 4
+SUBAGENT_RESUME_TURNS = 20
 SUBAGENT_DEFAULT_MAX_TURNS = 20
 SUBAGENT_WORKER_DEFAULT_MAX_TURNS = 25
 SUBAGENT_DEFAULT_OUTPUT_CAP = 8192
@@ -84,7 +87,7 @@ BLIND_DIFF_SHARD_PROMPT = (
     "## Overall authorized user task (for scope and context)\n"
     "{task_prompt}\n\n"
     "## Blind Diff Verification Assignment\n"
-    "You are an independent read-only verifier (`bash`, `read`, and `search` only; do not modify files or restart services). "
+    "You are an independent read-only verifier (`bash` and `read` only; do not modify files or restart services). "
     "Below are the mechanical file modifications made so far (via edit/write).\n"
     "Modified targets (via edit/write): {modified_list}\n"
     "Reusable verification scripts (inspect and replay safely if relevant): {oracle_list}\n\n"
@@ -103,7 +106,7 @@ BLIND_CYCLE2_DIFF_PROMPT = (
     "## Overall authorized user task (for scope and context)\n"
     "{task_prompt}\n\n"
     "## Blind Post-Fix Re-Verification Assignment (Cycle 2)\n"
-    "You are an independent read-only verifier (`bash`, `read`, and `search` only; do not modify files or restart services). "
+    "You are an independent read-only verifier (`bash` and `read` only; do not modify files or restart services). "
     "Below are ONLY the newly modified file changes applied after an earlier verification pass.\n"
     "Newly modified targets (via edit/write): {modified_list}\n"
     "Reusable verification scripts (inspect and replay safely if relevant): {oracle_list}\n\n"
@@ -121,7 +124,7 @@ BLIND_CLAIM_SHARD_PROMPT = (
     "## Overall authorized user task (for scope and context)\n"
     "{task_prompt}\n\n"
     "## Blind Live Claim Verification Assignment\n"
-    "You are an independent read-only verifier (`bash`, `read`, and `search` only; do not modify files or restart services). "
+    "You are an independent read-only verifier (`bash` and `read` only; do not modify files or restart services). "
     "No files were modified via `edit`/`write` (either this is an investigation/submission task or changes were "
     "made via shell commands).\n"
     "Reusable verification scripts (inspect and replay safely if relevant): {oracle_list}\n\n"
@@ -143,7 +146,7 @@ BLIND_COVERAGE_SHARD_PROMPT = (
     "## Overall authorized user task (for scope and context)\n"
     "{task_prompt}\n\n"
     "## Blind Coverage-Guided Verification Assignment\n"
-    "You are an independent read-only verifier (`bash`, `read`, and `search` only; do not modify files or restart services).\n"
+    "You are an independent read-only verifier (`bash` and `read` only; do not modify files or restart services).\n"
     "Files modified so far (via edit/write): {modified_list}\n"
     "Reusable verification scripts (inspect and replay safely if relevant): {oracle_list}\n"
     "Files already read with 0 edits (via read; do not re-spend turns on already-read top-level configs or OS files): "
@@ -186,14 +189,36 @@ def _blind_falsify_enabled(explicit: bool | None = None) -> bool:
         return bool(explicit)
     for var in ("MESH_BLIND_FALSIFY", "MESH_BLIND_VERIFY"):
         val = (os.environ.get(var) or "").strip().lower()
+        if val in {"1", "true", "yes", "on"}:
+            return True
         if val in {"0", "false", "no", "off"}:
             return False
-    return True
+    return False
+
+
+def _resolve_max_resumes(explicit: int | None = None) -> int:
+    if explicit is not None:
+        if isinstance(explicit, bool):
+            raise ValueError(f"max_resumes must be a non-negative integer, got {explicit!r}")
+        return max(0, int(explicit))
+    raw = (os.environ.get("MESH_MAX_RESUMES") or "").strip()
+    if raw:
+        try:
+            val = int(raw)
+            if val >= 0:
+                return val
+        except ValueError:
+            pass
+    return SUBAGENT_DEFAULT_MAX_RESUMES
 
 
 _BLIND_LABEL_RE = re.compile(r"^(?:final\s+)?(?:verdict|status|result)\s*:\s*", re.IGNORECASE)
 _BLIND_NEG_END_RE = re.compile(
     r"\b(?:not|cannot|can't|couldn't|won't|don't|unable|never|neither|nor|refuse|refusing)\b(?:\s+\w+){0,3}\s*[:,-]*$",
+    re.IGNORECASE,
+)
+_BLIND_NEG_START_RE = re.compile(
+    r"^(?:is|was|does|did|cannot|can't|couldn't|won't)\s+not\b|^(?:cannot|can't|couldn't|won't)\b",
     re.IGNORECASE,
 )
 
@@ -202,18 +227,25 @@ def _is_clean_blind_verdict(text: str) -> bool:
     stripped = text.strip()
     if not stripped:
         return True
-    trim = "`*_.:;!? \t\r\n"
+    trim = "`*_.:;!?# \t\r\n"
     raw_lines = [ln.strip() for ln in stripped.splitlines() if ln.strip()]
     if not raw_lines:
         return True
-    last = _BLIND_LABEL_RE.sub("", raw_lines[-1].strip(trim)).strip(trim)
-    if last != BLIND_CLEAN_TOKEN:
-        return False
-    if len(raw_lines) >= 2:
-        prev = raw_lines[-2]
-        if not prev.endswith((".", "!", "?")) and _BLIND_NEG_END_RE.search(prev):
+
+    def _norm(line: str) -> str:
+        return _BLIND_LABEL_RE.sub("", line.strip(trim)).strip(trim)
+
+    if _norm(raw_lines[0]) == BLIND_CLEAN_TOKEN:
+        if len(raw_lines) >= 2 and _BLIND_NEG_START_RE.search(raw_lines[1]):
             return False
-    return True
+        return True
+    if _norm(raw_lines[-1]) == BLIND_CLEAN_TOKEN:
+        if len(raw_lines) >= 2:
+            prev = raw_lines[-2]
+            if not prev.endswith((".", "!", "?")) and _BLIND_NEG_END_RE.search(prev):
+                return False
+        return True
+    return False
 
 
 def _select_round_robin_paths(keys: list[tuple[str, str]], limit: int) -> list[tuple[str, str]]:
@@ -406,6 +438,7 @@ class MeshAgent:
         subagent_id: str | None = None,
         allowed_tools: set[str] | frozenset[str] | None = None,
         max_subagents: int = SUBAGENT_MAX_CALLS_PER_RUN,
+        max_resumes: int | None = None,
         subagent_output_cap: int | None = None,
         blind_verify: bool | None = None,
         blind_max_cycles: int | None = None,
@@ -422,6 +455,7 @@ class MeshAgent:
         self.subagent_mode = subagent_mode
         self.subagent_scope = subagent_scope
         self.max_subagents = max(0, int(max_subagents)) if depth == 0 else 0
+        self.max_resumes = _resolve_max_resumes(max_resumes) if (depth == 0 and self.max_subagents > 0) else 0
         self._blind_verify = blind_verify
         self._blind_max_cycles = blind_max_cycles
 
@@ -448,13 +482,20 @@ class MeshAgent:
         self.last_ctx_tok = 0
         self.compacted_len = 0  # history length right after the last compaction
         self._subagent_sem = asyncio.Semaphore(SUBAGENT_MAX_CONCURRENCY)
+        self._subagent_state_lock = asyncio.Lock()
         self._subagent_seq = 0
+        self._resume_seq = 0
+        self._resumable_subagents: dict[str, MeshAgent] = {}
+        self._active_subagents: set[str] = set()
         self._active_write_scopes: dict[str, tuple[tuple[str, str], str]] = {}
         self._last_text: str | None = None
         self._last_error: str | None = None
         self._last_history: list[dict[str, Any]] = []
         self._asst_prefix_streak: tuple[str, int] = ("", 0)
         self._tool_calls_count = 0
+        self._loop_turns = 0
+        self._turn_budget = 0
+        self._hit_turn_cap = False
         self._blind_checked = False
         self._blind_cycles_done = 0
         self._blind_c1_had_findings = False
@@ -506,10 +547,16 @@ class MeshAgent:
         return max(0, self.max_subagents - self._blind_slots())
 
     def system_prompt(self) -> str:
+        pid1_rule = (
+            "Before restarting any daemon, inspect process supervision (`ps -ef` / PID 1) and prefer an "
+            "in-place reload (`SIGHUP` or service reload); never `kill` or `pkill` PID 1 or a container's "
+            "foreground main process (`-F`/`-D`/`--nodaemon`/`--foreground`), as killing PID 1 terminates "
+            "the container."
+        )
         if self.depth > 0:
             if self.subagent_mode == "blind":
                 return (
-                    "You are an independent read-only verifier subagent (`bash`, `read`, and `search` only). "
+                    "You are an independent read-only verifier subagent (`bash` and `read` only). "
                     "Do not modify files, restart services, or alter system state. "
                     "Run concise read-only code inspections and safe live functional or negative/boundary checks. "
                     "Reply ONLY with verified reproducible failing proofs (`file:line`, exact command, observed output) "
@@ -519,19 +566,27 @@ class MeshAgent:
             if self.subagent_mode == "worker":
                 return (
                     f"You are a scope-fenced worker subagent assigned exclusively to scope `{self.subagent_scope}`. "
-                    "You have `bash`, `read`, `search`, `edit`, `write`, and `terminal`. "
+                    "You have `bash`, `read`, `edit`, `write`, and `terminal`. "
+                    "Use `bash(host=...)`, `read(host=...)`, `edit(host=...)`, and `write(host=...)` directly for "
+                    "remote targets instead of nested `ssh` quoting. "
                     "Only modify target files and services within your assigned scope; put reusable non-destructive "
                     "verification scripts under `$MESH_OUT_DIR/oracles/` (or temporary scratch files under `$TMPDIR`). "
-                    "Do not stop at the first issue or at top-level configuration files: trace enabled routes, "
-                    "extensions, and core request, account, file, and data handlers to their implementations. "
-                    "For every edit, verify both normal service health and a concrete negative or boundary input "
-                    "check proving the unwanted behavior is rejected. "
+                    "Map application entrypoints, configuration, and auth/data boundaries first rather than spending "
+                    "half the turn budget on generic OS sweeps. "
+                    "Passing integrity/diff checks or clean OS/log hygiene does NOT mean application code is "
+                    "defect-free: inspect actual auth/session, access-control, input-handling, external "
+                    "helper/subprocess invocations, and sibling endpoints/callers even when a scope looks clean on diff. "
+                    "Verify every fix across sibling callers/routes (not just one endpoint) with an executable health "
+                    "check and a concrete negative or boundary check (saving reusable non-destructive checks under "
+                    "`$MESH_OUT_DIR/oracles/`), and never run passive `sleep` monitoring loops inside a worker. "
+                    f"{pid1_rule} "
                     "When finished, reply without a tool call with a terse structured summary of: modified files, "
                     "inspected handlers, live verification results, and any unchecked areas.\n"
                     f"Tool outputs over {self.output_cap} bytes are saved under {self.out_dir}; inspect them with `read`."
                 )
             return (
-                "You are a read-only investigator and auditor subagent. You only have `bash`, `read`, and `search`. "
+                "You are a read-only investigator and auditor subagent. You only have `bash` and `read`. "
+                "Use `bash(host=...)` and `read(host=...)` directly for remote targets instead of nested `ssh` quoting. "
                 "Do not modify files, restart services, or alter system state; inspect only. "
                 "Read actual source handlers, extensions, auth/data-exposure paths, configs, and unexpected "
                 "file or integrity anomalies rather than stopping at directory listings or summaries. Batch "
@@ -543,23 +598,24 @@ class MeshAgent:
                 f"Tool outputs over {self.output_cap} bytes are saved under {self.out_dir}; inspect them with `read`."
             )
         parent_budget = self._parent_subagent_budget()
+        resume_note = f" + {self.max_resumes} resumes" if self.max_resumes > 0 else ""
         subagent_tool_line = (
-            "- `subagent`: launch a fresh-context subagent (supports parallel calls; default `mode=\"inspect\"` "
-            "with `bash`, `read`, and `search` only, or `mode=\"worker\"` with `bash`, `read`, `search`, `edit`, "
-            "`write`, and `terminal` fenced to a non-overlapping `scope` host or directory) to audit or work on "
-            "independent hosts, services, or subsystems in parallel, or for targeted follow-up verification "
-            f"(up to {parent_budget} calls per run).\n"
+            "- `subagent`: launch a fresh-context subagent (supports parallel calls; `mode=\"worker\"` with "
+            "`bash`, `read`, `edit`, `write`, and `terminal` fenced to a non-overlapping `scope` host or "
+            "directory, or read-only `mode=\"inspect\"` with `bash` and `read` only), or pass `resume=\"<id>\"` "
+            "with a focused follow-up `prompt` to continue an earlier subagent on its warm history "
+            f"(up to {parent_budget} fresh calls{resume_note} per run).\n"
             if parent_budget > 0
             else ""
         )
         subagent_discipline_line = (
-            f"- For multi-component tasks, prefer 1 parallel discovery wave of `subagent` workers across "
-            "independent hosts, services, or subsystems (inspecting actual handlers, extensions, "
-            "auth/data-exposure paths, and file-integrity anomalies) plus optional targeted follow-up within "
-            f"your {parent_budget}-subagent run budget. When independent hosts or directories each need "
-            "end-to-end audit, edits, and live verification, you may assign non-overlapping `mode=\"worker\"` "
-            "subagents (one per `scope`) so each audits, edits, and verifies normal health plus negative/boundary "
-            "checks inside its scope; otherwise keep modifications in the main agent.\n"
+            "- For multi-host, multi-service, or multi-module tasks requiring investigation, edits, and "
+            "verification, when multiple independent subsystems or hosts fit within your subagent budget, "
+            "dispatch dedicated `mode=\"worker\"` subagents across all of them (one per non-overlapping `scope`) "
+            "as the primary mode rather than leaving slots unused and doing shallow leftover checks in the parent; "
+            "use `mode=\"inspect\"` only when you need read-only auditing. When a subagent returns "
+            "`status=TURN_CAP_REACHED` (especially with `files_modified=0`) and meaningful time remains, prefer "
+            "`subagent(resume=\"<id>\", prompt=\"...\")` with a sharper next hypothesis before concluding.\n"
             if parent_budget > 0
             else ""
         )
@@ -567,11 +623,10 @@ class MeshAgent:
             "You are an autonomous agent working in a terminal on the user's task. Keep working until the task "
             "is complete, then reply without a tool call; that reply ends the run.\n\n"
             "Tools (parallel calls are supported; parameters are documented in each tool's schema):\n"
-            "- `bash`: run a one-shot, non-interactive command locally or on an optional SSH `host` and get its "
-            "output and exit code. Give long-running commands a larger timeout, or run them in the background "
-            "with output redirected to a file.\n"
-            "- `search`: search `content` (regex), `files` (paths), or `symbols` (definitions and routes) locally "
-            "or on an SSH `host`, auto-skipping VCS/vendor/binary/minified noise.\n"
+            "- `bash`: run a one-shot, non-interactive command locally or directly on an SSH target via `host` "
+            "(prefer `bash(host=...)` over nested `ssh` quoting for remote commands) and get its output and exit "
+            "code. Give long-running commands a larger timeout, or run them in the background with output "
+            "redirected to a file.\n"
             "- `terminal`: keep named interactive sessions (shells, REPLs, SSH, database or network clients, "
             "listeners) alive across turns: `start` one, `send` literal input, `poll` for new output, `list` "
             "active sessions, and `stop` sessions you no longer need.\n"
@@ -586,6 +641,7 @@ class MeshAgent:
             "long conversations are compacted and older messages become unavailable.\n"
             "- Do not repeat an approach or command that already failed or gave the same output unless something "
             "relevant changed; batch independent read-only checks in parallel and avoid unnecessary `sleep` waits.\n"
+            f"- {pid1_rule}\n"
             "- Verify outcomes instead of assuming them: confirm actions or changes took effect (and, when modifying "
             "services, that they remain healthy). For repeatable checks, save reusable non-destructive verification "
             f"scripts under {self.out_dir / 'oracles'} (via `$MESH_OUT_DIR/oracles/`) so they can be re-run cheaply "
@@ -920,6 +976,17 @@ class MeshAgent:
                 parts.append(hdr + "\n" + "\n".join(reversed(kept)))
         return "\n\n".join(parts)
 
+    @staticmethod
+    def _format_subagent_header(sub_id: str, mode: str, sub: MeshAgent, *, ok: bool) -> str:
+        status = "ERROR" if not ok else ("TURN_CAP_REACHED" if sub._hit_turn_cap else "DONE")
+        with sub.tools._track_lock:
+            files_modified = len(sub.tools._modified_paths)
+            commands = sub.tools._bash_commands
+        return (
+            f"[subagent id={sub_id} mode={mode} status={status} "
+            f"turns={sub._loop_turns}/{sub._turn_budget} files_modified={files_modified} commands={commands}]"
+        )
+
     async def _run_subagent(
         self,
         args: dict[str, Any],
@@ -929,9 +996,109 @@ class MeshAgent:
     ) -> tuple[str, bool]:
         if "_parse_error" in args:
             return f"error: {args['_parse_error']}", True
-        raw_prompt = args.get("prompt")
+        raw_prompt = args.get("prompt") if args.get("prompt") is not None else args.get("task")
         if not isinstance(raw_prompt, str) or not raw_prompt.strip():
             return "error: subagent requires a non-empty prompt", True
+
+        raw_resume = args.get("resume")
+        if raw_resume is not None and raw_resume != "":
+            if not isinstance(raw_resume, str) or not raw_resume.strip():
+                return f"error: resume must be a non-empty subagent id string, got {raw_resume!r}", True
+            resume_id = raw_resume.strip()
+            try:
+                mt = ToolExecutor._parse_int(args.get("max_turns"), SUBAGENT_RESUME_TURNS, "max_turns")
+            except ValueError as exc:
+                return f"error: {exc}", True
+            if mt < 1:
+                return f"error: max_turns must be a positive integer, got {mt}", True
+            mt = min(SUBAGENT_MAX_TURNS_CAP, mt)
+
+            raw_mode = args.get("mode")
+            raw_scope = args.get("scope")
+            budget = self._parent_subagent_budget()
+            async with self._subagent_state_lock:
+                sub = self._resumable_subagents.get(resume_id)
+                if sub is None:
+                    known = ", ".join(sorted(self._resumable_subagents)) or "none"
+                    return f"error: unknown subagent id {resume_id!r} to resume (known: {known})", True
+                if raw_mode is not None and raw_mode != "":
+                    if not isinstance(raw_mode, str) or raw_mode.strip().lower() != sub.subagent_mode:
+                        return (
+                            f"error: cannot change mode of subagent {resume_id!r} on resume "
+                            f"(existing mode={sub.subagent_mode!r})"
+                        ), True
+                if raw_scope is not None and raw_scope != "":
+                    if (
+                        not isinstance(raw_scope, str)
+                        or not sub.subagent_scope
+                        or _parse_scope(raw_scope.strip()) != _parse_scope(sub.subagent_scope)
+                    ):
+                        return (
+                            f"error: cannot change scope of subagent {resume_id!r} on resume "
+                            f"(existing scope={sub.subagent_scope!r})"
+                        ), True
+                if resume_id in self._active_subagents:
+                    return f"error: subagent {resume_id!r} is currently running; wait for it to finish before resuming", True
+                parsed_scope: tuple[str, str] | None = None
+                if sub.subagent_mode == "worker" and sub.subagent_scope:
+                    parsed_scope = _parse_scope(sub.subagent_scope)
+                    for active_scope, active_label in self._active_write_scopes.values():
+                        if _scopes_collide(parsed_scope, active_scope):
+                            return (
+                                f"error: resumed worker scope {sub.subagent_scope!r} collides with active worker scope "
+                                f"{active_label!r}; run sequentially or assign non-overlapping scopes"
+                            ), True
+                if self._resume_seq >= self.max_resumes:
+                    return (
+                        f"Subagent resume budget reached ({self._resume_seq}/{self.max_resumes} resumes used in this run); "
+                        "finish directly with bash/read/edit/write."
+                    ), False
+                self._resume_seq += 1
+                resume_num = self._resume_seq
+                self._active_subagents.add(resume_id)
+                if parsed_scope is not None and sub.subagent_scope:
+                    self._active_write_scopes[resume_id] = (parsed_scope, sub.subagent_scope)
+
+            mode = sub.subagent_mode
+            footer = f"\n\n[subagent resume {resume_num}/{self.max_resumes} used; fresh {self._subagent_seq}/{budget}]"
+            try:
+                async with self._subagent_sem:
+                    if stop_event.is_set():
+                        raise asyncio.CancelledError
+                    try:
+                        ok = await sub.resume(raw_prompt, stop_event, max_turns=mt)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        header = self._format_subagent_header(resume_id, mode, sub, ok=False)
+                        salvage = self._salvage_subagent_trail(sub)
+                        extra = f"\n\n{salvage}" if salvage else ""
+                        body = self.tools.spill_if_needed(
+                            f"error: subagent {resume_id} resume failed: {exc}{extra}", f"sub_{resume_id}_r{resume_num}_result"
+                        )
+                        mod_note = self._format_worker_modified(mode, sub)
+                        return f"{header}\n{body}{mod_note}{footer}", True
+                    finally:
+                        self.tools.merge_tracking_from(sub.tools)
+                    if stop_event.is_set():
+                        raise asyncio.CancelledError
+                    header = self._format_subagent_header(resume_id, mode, sub, ok=ok)
+                    mod_note = self._format_worker_modified(mode, sub)
+                    if ok:
+                        body = self.tools.spill_if_needed(
+                            sub._last_text or "(subagent completed with no text)", f"sub_{resume_id}_r{resume_num}_result"
+                        )
+                        return f"{header}\n{body}{mod_note}{footer}", False
+                    reason = sub._last_error or "stopped without a final reply"
+                    salvage = self._salvage_subagent_trail(sub)
+                    extra = f"\n\n{salvage}" if salvage else ""
+                    body = self.tools.spill_if_needed(
+                        f"[subagent {resume_id} failed: {reason}]{extra}", f"sub_{resume_id}_r{resume_num}_result"
+                    )
+                    return f"{header}\n{body}{mod_note}{footer}", True
+            finally:
+                self._active_subagents.discard(resume_id)
+                self._active_write_scopes.pop(resume_id, None)
 
         raw_mode = args.get("mode")
         if raw_mode is None or raw_mode == "":
@@ -942,7 +1109,7 @@ class MeshAgent:
             return f"error: invalid subagent mode {raw_mode!r} (expected 'inspect' or 'worker')", True
 
         scope_str = ""
-        parsed_scope: tuple[str, str] | None = None
+        parsed_scope = None
         if mode == "worker":
             raw_scope = args.get("scope")
             if not isinstance(raw_scope, str) or not raw_scope.strip():
@@ -961,14 +1128,6 @@ class MeshAgent:
             return f"error: max_turns must be a positive integer, got {mt}", True
         mt = min(SUBAGENT_MAX_TURNS_CAP, mt)
 
-        if parsed_scope is not None:
-            for active_scope, active_label in self._active_write_scopes.values():
-                if _scopes_collide(parsed_scope, active_scope):
-                    return (
-                        f"error: concurrent worker scope {scope_str!r} collides with active worker scope "
-                        f"{active_label!r}; run sequentially or assign non-overlapping scopes"
-                    ), True
-
         notes_tail = self._read_notes_tail(SUBAGENT_NOTES_TAIL_CHARS)
         notes_block = f"\n\n## Shared session notes tail (read-only)\n{notes_tail}" if notes_tail else ""
         sub_prompt = raw_prompt
@@ -983,16 +1142,31 @@ class MeshAgent:
             sub_prompt = f"{notes_block.lstrip()}\n\n## Assigned subagent investigation\n{raw_prompt}"
 
         budget = self._parent_subagent_budget()
-        if self._subagent_seq >= budget:
-            return (
-                f"Subagent budget reached ({self._subagent_seq}/{budget} used in this run); "
-                "finish directly with bash/read/edit/write."
-            ), False
-        self._subagent_seq += 1
-        sub_num = self._subagent_seq
-        sub_id = f"s{sub_num}"
-        if parsed_scope is not None:
-            self._active_write_scopes[sub_id] = (parsed_scope, scope_str)
+        async with self._subagent_state_lock:
+            if parsed_scope is not None:
+                for active_scope, active_label in self._active_write_scopes.values():
+                    if _scopes_collide(parsed_scope, active_scope):
+                        return (
+                            f"error: concurrent worker scope {scope_str!r} collides with active worker scope "
+                            f"{active_label!r}; run sequentially or assign non-overlapping scopes"
+                        ), True
+            if self._subagent_seq >= budget:
+                rem_resumes = max(0, self.max_resumes - self._resume_seq)
+                hint = (
+                    f" You still have {rem_resumes} resume(s) available via subagent(resume=\"<id>\", prompt=\"...\"), "
+                    "or finish directly with bash/read/edit/write."
+                    if (rem_resumes > 0 and self._resumable_subagents)
+                    else " finish directly with bash/read/edit/write."
+                )
+                return (
+                    f"Subagent budget reached ({self._subagent_seq}/{budget} used in this run);{hint}"
+                ), False
+            self._subagent_seq += 1
+            sub_num = self._subagent_seq
+            sub_id = f"s{sub_num}"
+            self._active_subagents.add(sub_id)
+            if parsed_scope is not None:
+                self._active_write_scopes[sub_id] = (parsed_scope, scope_str)
         footer = f"\n\n[subagent {sub_num}/{budget} used]"
         try:
             async with self._subagent_sem:
@@ -1023,25 +1197,30 @@ class MeshAgent:
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
+                    header = self._format_subagent_header(sub_id, mode, sub, ok=False)
                     salvage = self._salvage_subagent_trail(sub)
                     extra = f"\n\n{salvage}" if salvage else ""
                     body = self.tools.spill_if_needed(f"error: subagent {sub_id} failed: {exc}{extra}", f"sub_{sub_id}_result")
                     mod_note = self._format_worker_modified(mode, sub)
-                    return f"{body}{mod_note}{footer}", True
+                    return f"{header}\n{body}{mod_note}{footer}", True
                 finally:
                     self.tools.merge_tracking_from(sub.tools)
+                    if len(sub._last_history) >= 2:
+                        self._resumable_subagents[sub_id] = sub
                 if stop_event.is_set():
                     raise asyncio.CancelledError
+                header = self._format_subagent_header(sub_id, mode, sub, ok=ok)
                 mod_note = self._format_worker_modified(mode, sub)
                 if ok:
                     body = self.tools.spill_if_needed(sub._last_text or "(subagent completed with no text)", f"sub_{sub_id}_result")
-                    return f"{body}{mod_note}{footer}", False
+                    return f"{header}\n{body}{mod_note}{footer}", False
                 reason = sub._last_error or "stopped without a final reply"
                 salvage = self._salvage_subagent_trail(sub)
                 extra = f"\n\n{salvage}" if salvage else ""
                 body = self.tools.spill_if_needed(f"[subagent {sub_id} failed: {reason}]{extra}", f"sub_{sub_id}_result")
-                return f"{body}{mod_note}{footer}", True
+                return f"{header}\n{body}{mod_note}{footer}", True
         finally:
+            self._active_subagents.discard(sub_id)
             self._active_write_scopes.pop(sub_id, None)
 
     @staticmethod
@@ -1298,31 +1477,70 @@ class MeshAgent:
         max_turns=None imposes no turn limit; a positive integer fails the run once it is reached.
         """
         try:
-            return await self._run(prompt, stop_event, max_turns)
+            self._asst_prefix_streak = ("", 0)
+            self._tool_calls_count = 0
+            self._loop_turns = 0
+            self._turn_budget = max_turns or 0
+            self._hit_turn_cap = False
+            self._last_text = None
+            self._last_error = None
+            self._blind_checked = False
+            self._blind_cycles_done = 0
+            self._blind_c1_had_findings = False
+            sys_prompt = self.system_prompt()
+            history: list[dict[str, Any]] = [
+                {"role": "system", "text": sys_prompt},
+                {"role": "user", "text": prompt},
+            ]
+            self._last_history = history
+            self._record_session({"type": "system", "text": sys_prompt})
+            self._record_session({"type": "user", "text": prompt})
+            return await self._run_loop(history, prompt, stop_event, max_turns)
+        finally:
+            self._active_write_scopes.clear()
+            self._active_subagents.clear()
+            self._resumable_subagents.clear()
+            await self.tools.close()
+
+    async def resume(
+        self,
+        follow_up: str,
+        stop_event: asyncio.Event,
+        *,
+        max_turns: int = SUBAGENT_RESUME_TURNS,
+    ) -> bool:
+        """Continue an existing agent conversation on its warm history with additional turns."""
+        try:
+            self._asst_prefix_streak = ("", 0)
+            self._hit_turn_cap = False
+            self._last_text = None
+            self._last_error = None
+            self._turn_budget += max_turns
+            history = list(self._last_history)
+            if history and history[-1].get("role") == "assistant" and history[-1].get("tool_calls"):
+                history.pop()
+            history.append({"role": "user", "text": follow_up})
+            self._last_history = history
+            self._record_session({"type": "user", "text": follow_up, "resume": True})
+            return await self._run_loop(history, follow_up, stop_event, max_turns)
         finally:
             self._active_write_scopes.clear()
             await self.tools.close()
 
-    async def _run(self, prompt: str, stop_event: asyncio.Event, max_turns: int | None) -> bool:
-        self._asst_prefix_streak = ("", 0)
-        self._tool_calls_count = 0
-        self._blind_checked = False
-        self._blind_cycles_done = 0
-        self._blind_c1_had_findings = False
-        sys_prompt = self.system_prompt()
-        history: list[dict[str, Any]] = [
-            {"role": "system", "text": sys_prompt},
-            {"role": "user", "text": prompt},
-        ]
-        self._last_history = history
-        self._record_session({"type": "system", "text": sys_prompt})
-        self._record_session({"type": "user", "text": prompt})
+    async def _run_loop(
+        self,
+        history: list[dict[str, Any]],
+        prompt: str,
+        stop_event: asyncio.Event,
+        max_turns: int | None,
+    ) -> bool:
         cutoffs = 0
         turns = 0
         skip_proactive_compact = False
 
         while max_turns is None or turns < max_turns:
             turns += 1
+            self._loop_turns += 1
             if stop_event.is_set():
                 return False
             if skip_proactive_compact:
@@ -1523,6 +1741,7 @@ class MeshAgent:
                 return True
 
             tag_prefix = f"sub_{self.subagent_id}_" if self.subagent_id else ""
+            local_sets = local_change_sets(tcs, self.tools.allowed_tools)
 
             async def run_one(idx: int, tc: dict[str, Any]) -> dict[str, Any]:
                 tname = (tc.get("name") or "").strip()
@@ -1540,6 +1759,10 @@ class MeshAgent:
                 try:
                     if tname.lower() == "subagent" and self.depth == 0:
                         out_txt, is_err = await self._run_subagent(args, stop_event, task_prompt=prompt)
+                    elif idx in local_sets:
+                        out_txt, is_err = await self.tools.execute_local_set(
+                            local_sets[idx], tname, args, f"{tag_prefix}t{self.turn}_{idx}"
+                        )
                     else:
                         out_txt, is_err = await self.tools.execute(tname, args, f"{tag_prefix}t{self.turn}_{idx}")
                 except asyncio.CancelledError:
@@ -1592,6 +1815,7 @@ class MeshAgent:
             history.append({"role": "tool_results", "results": results})
 
         if self.depth > 0 and max_turns is not None:
+            self._hit_turn_cap = True
             return await self._wrapup_subagent(history, stop_event, max_turns)
         self._emit_error(f"Reached max_turns ({max_turns}) without a final reply")
         return False

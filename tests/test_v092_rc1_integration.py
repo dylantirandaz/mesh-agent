@@ -38,11 +38,11 @@ async def test_v092_rc1_workers_roll_up_diffs_and_reads_into_6plus2_blind_falsif
       AND bv2 (receives app.py as modified + cfg.ini in zero-edit coverage-repulsion list).
     - bv1 reproduces a failing proof -> parent fixes app.py cleanly with 0 stdout errors and valid cost.total.
     """
-    monkeypatch.delenv("MESH_BLIND_FALSIFY", raising=False)
+    monkeypatch.setenv("MESH_BLIND_FALSIFY", "1")
     monkeypatch.delenv("MESH_BLIND_VERIFY", raising=False)
     monkeypatch.delenv("MESH_SUBAGENT_OUTPUT_CAP", raising=False)
 
-    assert __version__ == "0.9.3-rc2"
+    assert __version__ == "0.9.4-rc1"
 
     svc_a = tmp_path / "svc_a"
     svc_b = tmp_path / "svc_b"
@@ -74,7 +74,7 @@ async def test_v092_rc1_workers_roll_up_diffs_and_reads_into_6plus2_blind_falsif
                     self.turn += 1
                     if idx == 1:
                         # Worker A on svc_a: edits app.py AND writes a local scratch probe script in $MESH_OUT_DIR.
-                        assert tool_names == {"bash", "read", "search", "edit", "write", "terminal"}
+                        assert tool_names == {"bash", "read", "edit", "write", "terminal"}
                         if self.turn == 1:
                             # Extract worker's isolated out_dir from system prompt.
                             sys_txt = history[0]["text"]
@@ -91,12 +91,12 @@ async def test_v092_rc1_workers_roll_up_diffs_and_reads_into_6plus2_blind_falsif
                         return _reply("Worker A patched svc_a/app.py", cost=0.002)
                     if idx == 2:
                         # Worker B on svc_b: reads cfg.ini, makes 0 edits.
-                        assert tool_names == {"bash", "read", "search", "edit", "write", "terminal"}
+                        assert tool_names == {"bash", "read", "edit", "write", "terminal"}
                         if self.turn == 1:
                             return _reply(None, [{"id": "wb_r", "name": "read", "arguments": {"path": str(cfg_b)}}], cost=0.002)
                         return _reply("Worker B inspected cfg.ini: no edits", cost=0.001)
                     # Blind shards (idx 3 = bv1 diff shard, idx 4 = bv2 coverage shard): read-only!
-                    assert tool_names == {"bash", "read", "search"}
+                    assert tool_names == {"bash", "read"}
                     shard_prompts.append(history[1]["text"])
                     if "Blind Diff Verification" in history[1]["text"]:
                         return _reply(
@@ -112,7 +112,7 @@ async def test_v092_rc1_workers_roll_up_diffs_and_reads_into_6plus2_blind_falsif
             parent_histories.append(json.loads(json.dumps(history)))
             if self.parent_turn == 1:
                 # Parent prompt must show 6-subagent budget (8 total = 6 parent + 2 blind) and mode='worker'.
-                assert "up to 6 calls per run" in history[0]["text"]
+                assert "up to 6 fresh calls" in history[0]["text"]
                 assert 'mode="worker"' in history[0]["text"]
                 return _reply(
                     None,
@@ -173,7 +173,7 @@ async def test_v092_rc1_attack_symmetry_worker_scratch_script_keeps_shard1_skipp
     - Scratch script is excluded from _modified_paths -> Shard 1 (bv1) is skipped at $0 cost.
     - Only Shard 2 (bv2) runs coverage-repulsed divergent exploration and returns NO_REPRODUCIBLE_GAP -> 0 extra parent turns!
     """
-    monkeypatch.delenv("MESH_BLIND_FALSIFY", raising=False)
+    monkeypatch.setenv("MESH_BLIND_FALSIFY", "1")
     monkeypatch.delenv("MESH_BLIND_VERIFY", raising=False)
 
     shard_prompts: list[str] = []

@@ -52,10 +52,10 @@ def _reply(text=None, tool_calls=None, *, cost=0.001, **extra):
 
 
 def test_version_and_daybreak_public_diff_critic_check(tmp_path):
-    assert __version__ == "0.9.3-rc2"
+    assert __version__ == "0.9.4-rc1"
     sub_def = next(t for t in MESH_TOOL_DEFS if t["name"] == "subagent")
     props = sub_def["parameters"]["properties"]
-    assert set(props.keys()) == {"prompt", "max_turns", "mode", "scope"}
+    assert set(props.keys()) == {"prompt", "resume", "max_turns", "mode", "scope"}
     assert props["mode"]["enum"] == ["inspect", "worker"]
     assert sub_def["parameters"]["required"] == ["prompt"]
 
@@ -71,12 +71,12 @@ def test_version_and_daybreak_public_diff_critic_check(tmp_path):
         subagent_scope="web01",
     ).system_prompt()
 
-    assert "mode=\"worker\"" in parent_p
-    assert "prefer 1 parallel discovery wave of `subagent` workers" in parent_p
+    assert 'mode="worker"' in parent_p
+    assert 'dispatch dedicated `mode="worker"` subagents across all of them' in parent_p
     assert "read-only investigator and auditor subagent" in inspect_p
     assert "scope-fenced worker subagent assigned exclusively to scope `web01`" in worker_p
-    assert "`bash`, `read`, `search`, `edit`, `write`, and `terminal`" in worker_p
-    assert "negative or boundary input check" in worker_p
+    assert "`bash`, `read`, `edit`, `write`, and `terminal`" in worker_p
+    assert "negative or boundary check" in worker_p
 
     corpus = "\n".join([parent_p, inspect_p, worker_p, json.dumps(sub_def)]).lower()
     forbidden = (

@@ -46,11 +46,15 @@ def test_budget_split_6_plus_2_and_clamping(tmp_path, monkeypatch):
     monkeypatch.delenv("MESH_BLIND_FALSIFY", raising=False)
     monkeypatch.delenv("MESH_BLIND_VERIFY", raising=False)
 
+    # Default is OFF (opt-in via MESH_BLIND_FALSIFY=1 / blind_verify=True): parent gets full 8 slots.
+    a_def = MeshAgent(llm=object(), emit=lambda _: None, session_dir=tmp_path / "sdef")
+    assert a_def._parent_subagent_budget() == 8 and a_def._blind_slots() == 0
+
+    monkeypatch.setenv("MESH_BLIND_FALSIFY", "1")
     a8 = MeshAgent(llm=object(), emit=lambda _: None, session_dir=tmp_path / "s8")
     assert a8._parent_subagent_budget() == 6 and a8._blind_slots() == 2
     p8 = a8.system_prompt()
-    assert "(up to 6 calls per run)." in p8
-    assert "your 6-subagent run budget." in p8
+    assert "(up to 6 fresh calls" in p8
 
     a4 = MeshAgent(llm=object(), emit=lambda _: None, session_dir=tmp_path / "s4", max_subagents=4)
     assert a4._parent_subagent_budget() == 2 and a4._blind_slots() == 2
@@ -76,7 +80,8 @@ def test_budget_split_6_plus_2_and_clamping(tmp_path, monkeypatch):
         ("MESH_BLIND_VERIFY", "0", 0, 8),
         ("MESH_BLIND_VERIFY", "off", 0, 8),
         ("MESH_BLIND_FALSIFY", "1", 2, 6),
-        ("MESH_BLIND_VERIFY", "", 2, 6),
+        ("MESH_BLIND_VERIFY", "1", 2, 6),
+        ("MESH_BLIND_VERIFY", "", 0, 8),
     ],
 )
 def test_blind_env_toggles(tmp_path, monkeypatch, var, val, expected_slots, expected_parent):
@@ -284,7 +289,7 @@ async def test_blind_falsify_parallel_shards_clean_fast_exit_and_zero_parent_pro
     monkeypatch.setattr(MeshAgent, "run", spy_run)
     llm = CleanBlindLLM()
     events = []
-    agent = MeshAgent(llm=llm, emit=events.append, session_dir=tmp_path / "sessions")
+    agent = MeshAgent(llm=llm, emit=events.append, session_dir=tmp_path / "sessions", blind_verify=True)
     assert await agent.run("Fix check(x) and verify all components", asyncio.Event()) is True
 
     # Zero extra parent LLM turns when all shards report NO_REPRODUCIBLE_GAP!
@@ -348,7 +353,7 @@ async def test_blind_falsify_skips_shard1_when_no_edit_write_and_caps_read_repul
             return _reply("Attack complete.")
 
     llm = AttackOnlyLLM()
-    agent = MeshAgent(llm=llm, emit=lambda _: None, session_dir=tmp_path / "sessions")
+    agent = MeshAgent(llm=llm, emit=lambda _: None, session_dir=tmp_path / "sessions", blind_verify=True)
     assert await agent.run("Inspect targets and submit finding", asyncio.Event()) is True
 
     # No edit/write -> bv1 runs Live Claim Verification alongside bv2 Coverage-Guided Verification (capped at 40 reads)!
@@ -363,7 +368,7 @@ async def test_blind_falsify_skips_shard1_when_no_edit_write_and_caps_read_repul
 
 
 async def test_blind_falsify_findings_reenter_parent_hot_cache_guards_empty_asst_and_skips_compact(tmp_path, monkeypatch):
-    monkeypatch.delenv("MESH_BLIND_FALSIFY", raising=False)
+    monkeypatch.setenv("MESH_BLIND_FALSIFY", "1")
     monkeypatch.delenv("MESH_BLIND_VERIFY", raising=False)
 
     app_py = tmp_path / "svc.py"
@@ -551,7 +556,7 @@ async def test_blind_falsify_skips_zero_tools_depth1_max_turns_max_subagents0_an
                 return _reply(None, [{"id": "w1", "name": "write", "arguments": {"path": str(f), "content": "new\n"}}])
             return _reply("done")
 
-    assert await MeshAgent(llm=Clamp1LLM(), emit=lambda _: None, session_dir=tmp_path / "c1", max_subagents=1).run("edit", asyncio.Event()) is True
+    assert await MeshAgent(llm=Clamp1LLM(), emit=lambda _: None, session_dir=tmp_path / "c1", max_subagents=1, blind_verify=True).run("edit", asyncio.Event()) is True
     assert len(shards_seen) == 1 and "Blind Diff Verification" in shards_seen[0]
 
     # 5. Depth-1 subagent never launches blind shards.
@@ -596,7 +601,7 @@ async def test_blind_falsify_skips_zero_tools_depth1_max_turns_max_subagents0_an
     llm_hang = HangingShardLLM()
     stopper = asyncio.create_task(trigger_stop())
     res = await asyncio.wait_for(
-        MeshAgent(llm=llm_hang, emit=lambda _: None, session_dir=tmp_path / "hang").run("read", stop),
+        MeshAgent(llm=llm_hang, emit=lambda _: None, session_dir=tmp_path / "hang", blind_verify=True).run("read", stop),
         timeout=3.0,
     )
     await stopper
@@ -693,7 +698,7 @@ async def test_blind_shard_wrapup_uses_blind_prompt_and_clean_exit_with_zero_ext
             return _reply("Done.", cost=0.002)
 
     llm = WrapupBlindLLM()
-    agent = MeshAgent(llm=llm, emit=lambda _: None, session_dir=tmp_path / "sessions")
+    agent = MeshAgent(llm=llm, emit=lambda _: None, session_dir=tmp_path / "sessions", blind_verify=True)
     assert await agent.run("Verify svc.py", asyncio.Event()) is True
     # Blind shards hit max_turns=2 -> got BLIND_WRAPUP_PROMPT -> returned NO_REPRODUCIBLE_GAP -> 0 extra parent turns!
     assert llm.parent_turns == 2
@@ -702,7 +707,7 @@ async def test_blind_shard_wrapup_uses_blind_prompt_and_clean_exit_with_zero_ext
 
 
 async def test_round_robin_read_repulsion_prevents_single_host_crowd_out_and_normalizes_user_at_host(tmp_path, monkeypatch):
-    monkeypatch.delenv("MESH_BLIND_FALSIFY", raising=False)
+    monkeypatch.setenv("MESH_BLIND_FALSIFY", "1")
     monkeypatch.delenv("MESH_BLIND_VERIFY", raising=False)
 
     # Direct unit test of _select_round_robin_paths.

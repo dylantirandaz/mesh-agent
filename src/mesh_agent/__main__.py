@@ -35,6 +35,9 @@ async def amain(argv: list[str] | None = None) -> int:
     if isinstance(raw_subagents, bool) or not isinstance(raw_subagents, int) or raw_subagents < 0:
         parser.error(f"maxSubagents must be a non-negative integer, got {raw_subagents!r}")
     max_subagents = raw_subagents
+    raw_resumes = cfg.get("maxResumes")
+    if raw_resumes is not None and (isinstance(raw_resumes, bool) or not isinstance(raw_resumes, int) or raw_resumes < 0):
+        parser.error(f"maxResumes must be a non-negative integer, got {raw_resumes!r}")
     raw_sub_cap = cfg.get("subagentOutputCap")
     if raw_sub_cap is not None and (isinstance(raw_sub_cap, bool) or not isinstance(raw_sub_cap, int) or raw_sub_cap <= 0):
         parser.error(f"subagentOutputCap must be a positive integer, got {raw_sub_cap!r}")
@@ -72,6 +75,7 @@ async def amain(argv: list[str] | None = None) -> int:
         compact_threshold_tok=compact_threshold_tok,
         session_dir=session_dir,
         max_subagents=max_subagents,
+        max_resumes=raw_resumes,
         subagent_output_cap=raw_sub_cap,
         blind_verify=raw_blind,
         blind_max_cycles=raw_cycles,

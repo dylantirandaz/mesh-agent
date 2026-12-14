@@ -27,13 +27,13 @@ def _reply(text=None, tool_calls=None, *, cost=0.002, **extra):
     }
 
 
-async def test_v093_rc1_compaction_header_includes_bash_and_search_touched_hosts(tmp_path, monkeypatch):
-    monkeypatch.setattr("mesh_agent.tools._ssh_run", lambda target, script, timeout_s=20.0: (0, b"ok\n", ""))
+async def test_v093_rc1_compaction_header_includes_bash_and_read_touched_hosts(tmp_path, monkeypatch):
+    monkeypatch.setattr("mesh_agent.tools._ssh_run", lambda target, script, timeout_s=20.0: (0, b"__MESH_TOTAL__ 1\n    1 | ok\n", ""))
     agent = MeshAgent(llm=object(), emit=lambda _: None, session_dir=tmp_path / "sessions")
 
     _, e1 = await agent.tools.execute("bash", {"command": "hostname", "host": "root@APP01"}, "b1")
     assert not e1
-    _, e2 = await agent.tools.execute("search", {"mode": "files", "path": "/srv", "host": "db02"}, "s1")
+    _, e2 = await agent.tools.execute("read", {"path": "/srv/app.conf", "host": "db02"}, "r1")
     assert not e2
 
     header = agent._runtime_state_header()
@@ -43,11 +43,11 @@ async def test_v093_rc1_compaction_header_includes_bash_and_search_touched_hosts
 
 
 async def test_v093_rc1_revert_after_cycle1_triggers_cycle2_delta_recheck(tmp_path, monkeypatch):
-    monkeypatch.delenv("MESH_BLIND_FALSIFY", raising=False)
+    monkeypatch.setenv("MESH_BLIND_FALSIFY", "1")
     monkeypatch.delenv("MESH_BLIND_VERIFY", raising=False)
     monkeypatch.setenv("MESH_BLIND_MAX_CYCLES", "2")
 
-    assert __version__ == "0.9.3-rc2"
+    assert __version__ == "0.9.4-rc1"
     target = tmp_path / "handler.py"
     target.write_text("def ok():\n    return 1\n", encoding="utf-8")
 
@@ -61,7 +61,7 @@ async def test_v093_rc1_revert_after_cycle1_triggers_cycle2_delta_recheck(tmp_pa
         def fork_subagent(self, tools):
             self.fork_idx += 1
             names = {t["name"] for t in tools}
-            assert names == set(SUBAGENT_ALLOWED_TOOLS) == {"bash", "read", "search"}
+            assert names == set(SUBAGENT_ALLOWED_TOOLS) == {"bash", "read"}
 
             class Sub:
                 async def complete(self, history, *, tool_choice=None):
@@ -89,25 +89,13 @@ async def test_v093_rc1_revert_after_cycle1_triggers_cycle2_delta_recheck(tmp_pa
     # Cycle 1 ran bv1 + bv2 (2 shards), then post-revert Cycle 2 ran bv1_c2 (3rd shard) cleanly!
     assert len(shard_prompts) == 3
     assert "Blind Post-Fix Re-Verification" in shard_prompts[2]
-    assert "`bash`, `read`, and `search` only" in shard_prompts[2]
+    assert "`bash` and `read` only" in shard_prompts[2]
     assert os.path.realpath(str(target)) in shard_prompts[2]
 
 
-async def test_v093_rc1_remote_search_rg_branch_and_syntax_abspath(tmp_path, monkeypatch):
-    # (a) Remote search rg branch pipes through `rg --color=never -e`, preserving Rust regexes (no POSIX ERE downgrade).
-    captured_scripts: list[str] = []
-
-    def fake_ssh(target, script, timeout_s=20.0):
-        captured_scripts.append(script)
-        return 0, b"/srv/app.py:1:def foo():\n", ""
-
-    monkeypatch.setattr("mesh_agent.tools._ssh_run", fake_ssh)
+async def test_v093_rc1_syntax_abspath_handles_leading_dash_filenames(tmp_path, monkeypatch):
+    # External syntax linter receives os.path.abspath(path_str) (safe for leading-dash filenames).
     ex = ToolExecutor(out_dir=tmp_path / "out")
-    out, err = await ex.execute("search", {"mode": "symbols", "pattern": r"foo\d*", "path": "/srv", "host": "web01"}, "s1")
-    assert not err and "def foo" in out
-    assert "rg --color=never -e" in captured_scripts[0]
-
-    # (b) External syntax linter receives os.path.abspath(path_str) (safe for leading-dash filenames).
     seen_cmd: list[list[str]] = []
     dash_file = tmp_path / "-weird.sh"
     dash_file.write_text("echo ok\n", encoding="utf-8")
@@ -122,4 +110,4 @@ async def test_v093_rc1_remote_search_rg_branch_and_syntax_abspath(tmp_path, mon
     assert ToolExecutor._check_syntax_hint(str(dash_file), "echo ok\n", None) is None
     assert len(seen_cmd) == 1
     assert os.path.isabs(seen_cmd[0][2])
-    assert SUBAGENT_WORKER_ALLOWED_TOOLS == frozenset({"bash", "read", "search", "edit", "write", "terminal"})
+    assert SUBAGENT_WORKER_ALLOWED_TOOLS == frozenset({"bash", "read", "edit", "write", "terminal"})

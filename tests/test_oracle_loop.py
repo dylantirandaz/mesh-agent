@@ -87,7 +87,7 @@ async def test_oracle_discovery_parent_and_workers_and_write_exclusion(tmp_path,
 
 
 async def test_symmetrical_a_mode_bv1_claim_reproducer_and_oracle_injection(tmp_path, monkeypatch):
-    monkeypatch.delenv("MESH_BLIND_FALSIFY", raising=False)
+    monkeypatch.setenv("MESH_BLIND_FALSIFY", "1")
     monkeypatch.delenv("MESH_BLIND_VERIFY", raising=False)
     monkeypatch.delenv("MESH_BLIND_MAX_CYCLES", raising=False)
 
@@ -151,7 +151,7 @@ async def test_symmetrical_a_mode_bv1_claim_reproducer_and_oracle_injection(tmp_
 
 
 async def test_cycle2_fires_on_post_c1_edits_with_incremental_diff_and_0_turn_clean_exit(tmp_path, monkeypatch):
-    monkeypatch.delenv("MESH_BLIND_FALSIFY", raising=False)
+    monkeypatch.setenv("MESH_BLIND_FALSIFY", "1")
     monkeypatch.delenv("MESH_BLIND_VERIFY", raising=False)
     monkeypatch.delenv("MESH_BLIND_MAX_CYCLES", raising=False)
 
@@ -251,7 +251,7 @@ async def test_cycle2_fires_on_post_c1_edits_with_incremental_diff_and_0_turn_cl
 
 
 async def test_cycle2_guards_no_new_edits_max_cycles_1_worker_edits_and_never_loops(tmp_path, monkeypatch):
-    monkeypatch.delenv("MESH_BLIND_FALSIFY", raising=False)
+    monkeypatch.setenv("MESH_BLIND_FALSIFY", "1")
     monkeypatch.delenv("MESH_BLIND_VERIFY", raising=False)
     monkeypatch.delenv("MESH_BLIND_MAX_CYCLES", raising=False)
 
