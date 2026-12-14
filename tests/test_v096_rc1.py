@@ -107,7 +107,7 @@ async def test_v096_defaults_8kb_unclipped_handoff_and_two_resumes_per_id(tmp_pa
     monkeypatch.delenv("MESH_MAX_RESUMES_PER_WORKER", raising=False)
     monkeypatch.delenv("MESH_SUBAGENT_OUTPUT_CAP", raising=False)
 
-    assert __version__ == "0.9.6-rc1"
+    assert __version__ == "0.9.6-rc2"
     assert SUBAGENT_DEFAULT_MAX_TURNS == 25
     assert SUBAGENT_WORKER_DEFAULT_MAX_TURNS == 35
     assert SUBAGENT_DEFAULT_OUTPUT_CAP == 8192
@@ -296,3 +296,130 @@ def test_v096_prompts_and_schema_hygiene(tmp_path):
     # Worker: at most one concise standalone zero-argument script, no multi-KB markdown audit reports.
     assert "at most one concise standalone zero-argument verification script" in worker_p
     assert "multi-KB markdown audit reports" in worker_p
+    assert "password-reset" not in parent_p
+    assert "account/credential flows" in parent_p
+    assert "up to 2 resumes per id" not in sub_def["description"]
+
+
+# ----- 5. v0.9.6-rc2 Red-Team Regression Tests (All 5 Fixes) --------------------------------
+
+
+async def test_rc2_openrouter_summarize_retry_on_tool_calls_truncated_empty_and_p2_fixes(tmp_path, monkeypatch):
+    import io
+    import sys
+
+    # 1. P1-1: ProxyLLM on OpenRouter retries ONCE with authoritative role="user" + tool_choice="none" + low effort
+    #    when pass 1 returns tool_calls, truncated=True, or empty text, recovering cleanly without _digest fallback!
+    history = [
+        {"role": "system", "text": "sys"},
+        {"role": "user", "text": "task"},
+        {
+            "role": "assistant",
+            "text": "checking",
+            "reasoning_details": [{"type": "reasoning.text", "text": "thought"}],
+            "tool_calls": [{"id": "c1", "name": "bash", "arguments": {"command": "echo hi"}}],
+        },
+        {"role": "tool_results", "results": [{"id": "c1", "name": "bash", "content": "hi", "is_error": False}]},
+    ]
+    for mode, first_raw in (
+        (
+            "tool_calls",
+            {
+                "choices": [
+                    {
+                        "finish_reason": "tool_calls",
+                        "message": {
+                            "content": "Let me check notes first",
+                            "tool_calls": [{"id": "tc9", "type": "function", "function": {"name": "bash", "arguments": "{\"command\":\"id\"}"}}],
+                        },
+                    }
+                ],
+                "usage": {"prompt_tokens": 500, "prompt_tokens_details": {"cached_tokens": 490}, "completion_tokens": 20},
+            },
+        ),
+        (
+            "truncated",
+            {
+                "choices": [{"finish_reason": "length", "message": {"content": "partial summary..."}}],
+                "usage": {"prompt_tokens": 500, "prompt_tokens_details": {"cached_tokens": 490}, "completion_tokens": 50},
+            },
+        ),
+        (
+            "empty",
+            {
+                "choices": [{"finish_reason": "stop", "message": {"content": ""}}],
+                "usage": {"prompt_tokens": 500, "prompt_tokens_details": {"cached_tokens": 490}, "completion_tokens": 5},
+            },
+        ),
+    ):
+        sent: list[dict[str, Any]] = []
+
+        def fake_post(self, url, headers, body, _first=first_raw, _sent=sent):
+            _sent.append(body)
+            if len(_sent) == 1:
+                return _first
+            return {
+                "choices": [{"finish_reason": "stop", "message": {"content": f"## Objective, scope, and constraints\nrecovered-{mode}"}}],
+                "usage": {"prompt_tokens": 520, "prompt_tokens_details": {"cached_tokens": 0}, "completion_tokens": 30},
+            }
+
+        monkeypatch.setattr(ProxyLLM, "_post", fake_post)
+        or_llm = ProxyLLM(
+            {"provider": "openrouter", "model": "vendor/model-v1", "baseUrl": "http://127.0.0.1:9/v1", "apiKey": "k", "effort": "high"},
+            tools=MESH_TOOL_DEFS,
+        )
+        agent = MeshAgent(llm=or_llm, emit=lambda _: None, session_dir=tmp_path / f"sum_{mode}")
+        text, err = await agent._summarize(history)
+        assert err == "" and text and f"recovered-{mode}" in text
+        assert len(sent) == 2
+        # Pass 1: hot-cache tail note on tool message, no tool_choice, full effort="high".
+        assert "tool_choice" not in sent[0]
+        assert sent[0].get("reasoning") == {"effort": "high"}
+        assert sent[0]["messages"][-1]["role"] == "tool"
+        assert COMPACT_PROMPT in sent[0]["messages"][-1]["content"]
+        # Pass 2: authoritative role="user" COMPACT_PROMPT + tool_choice="none" + low effort.
+        assert sent[1].get("tool_choice") == "none"
+        assert sent[1].get("reasoning") == {"effort": "low"}
+        assert sent[1]["messages"][-1] == {"role": "user", "content": COMPACT_PROMPT}
+        records = [json.loads(ln) for ln in agent.session_file.read_text(encoding="utf-8").splitlines()]
+        assert [r.get("purpose") for r in records if r["type"] == "message"] == ["compaction", "compaction_retry"]
+
+    # 2. P2-1: _discover_oracles skips non-worker sub_N/oracles while preserving worker sub_N/oracles.
+    a_orc = MeshAgent(llm=object(), emit=lambda _: None, session_dir=tmp_path / "orc_filter")
+    inspect_sub = MeshAgent(llm=object(), emit=lambda _: None, session_dir=tmp_path / "orc_filter", depth=1, subagent_id="s1", subagent_mode="inspect")
+    worker_sub = MeshAgent(llm=object(), emit=lambda _: None, session_dir=tmp_path / "orc_filter", depth=1, subagent_id="s2", subagent_mode="worker", subagent_scope="web01")
+    a_orc._resumable_subagents["s1"] = inspect_sub
+    a_orc._resumable_subagents["s2"] = worker_sub
+    o_inspect = a_orc.out_dir / "sub_1" / "oracles" / "probe.py"
+    o_worker = a_orc.out_dir / "sub_2" / "oracles" / "check.py"
+    o_inspect.parent.mkdir(parents=True, exist_ok=True)
+    o_worker.parent.mkdir(parents=True, exist_ok=True)
+    o_inspect.write_text("import sys; sys.exit(1)\n", encoding="utf-8")
+    o_worker.write_text("print('ok')\n", encoding="utf-8")
+    found = a_orc._discover_oracles(executable_only=True)
+    assert str(o_worker) in found and str(o_inspect) not in found
+
+    # 3. P2-2: maxResumes=0 strips BOTH "(or resume a previous one)" AND ", 20 for resume" from max_turns description.
+    from mesh_agent import __main__ as cli
+
+    cfg = tmp_path / "cfg_no_res.json"
+    cfg.write_text(json.dumps({"provider": "openai", "model": "m", "baseUrl": "http://127.0.0.1:9", "apiKey": "k", "maxResumes": 0}))
+    captured_tools: list[list[dict[str, Any]]] = []
+
+    def fake_llm_init(self, cfg_obj, tools, **kw):
+        captured_tools.append(tools)
+        self.provider = cfg_obj["provider"]
+        self.model = cfg_obj["model"]
+
+    async def fake_run(self, prompt, stop_event, *, max_turns=None):
+        return True
+
+    monkeypatch.setattr(sys, "stdin", io.StringIO("hi"))
+    monkeypatch.setattr(ProxyLLM, "__init__", fake_llm_init)
+    monkeypatch.setattr(MeshAgent, "run", fake_run)
+    assert await cli.amain(["--config", str(cfg)]) == 0
+    sub_schema = next(t for t in captured_tools[0] if t["name"] == "subagent")
+    assert "resume" not in sub_schema["parameters"]["properties"]
+    assert "resume" not in sub_schema["description"].lower()
+    assert "resume" not in sub_schema["parameters"]["properties"]["max_turns"]["description"].lower()
+

@@ -619,7 +619,7 @@ async def test_stagnation_nudges_time_budget_early_yield_and_runtime_header(tmp_
 
 
 def test_v095_version_schema_and_prompt_hygiene(tmp_path):
-    assert __version__ == "0.9.6-rc1"
+    assert __version__ == "0.9.6-rc2"
     sub_def = next(t for t in MESH_TOOL_DEFS if t["name"] == "subagent")
     assert "Calls block synchronously until completion" in sub_def["description"]
     assert "already-exhausted surfaces to skip" in sub_def["description"]

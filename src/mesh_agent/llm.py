@@ -361,11 +361,12 @@ class ProxyLLM:
             return await self._complete_google(history, tool_choice=tool_choice, effort=eff)
         raise ValueError(f"Unsupported provider: {self.provider}")
 
-    async def complete_summary(self, history: list[dict[str, Any]]) -> dict[str, Any]:
+    async def complete_summary(self, history: list[dict[str, Any]], *, force_no_tools: bool = False) -> dict[str, Any]:
         """Run a fast, tool-disabled compaction summary without mutating shared LLM state."""
         # On OpenRouter chat-completions, passing tool_choice="none" or changing reasoning effort
-        # busts the KV prefix cache; keep tools and effort identical so compaction stays hot-cached.
-        if self.provider == "openrouter":
+        # busts the KV prefix cache; keep tools and effort identical on the primary pass and only
+        # force tool_choice="none" + low effort if a 1-shot retry is needed.
+        if self.provider == "openrouter" and not force_no_tools:
             return await self.complete(history, tool_choice=None, effort=self.effort)
         summary_effort = self.effort if self.effort in (None, "off", "minimal", "low") else "low"
         return await self.complete(history, tool_choice="none", effort=summary_effort)

@@ -40,7 +40,7 @@ _ANSI_RE = re.compile(
     r"|\x1b[()#%*+\-./][ -~]"
 )
 _BASH_MAX_BUFFER_BYTES = 16 * 1024 * 1024  # in-memory capture cap; excess is drained to EOF
-_BASH_OUTPUT_CAP = 12288  # parent bash ingress cap (depth-1 stays 6KB via output_cap)
+_BASH_OUTPUT_CAP = 12288  # parent bash ingress cap (depth-1 stays 8KB via subagent_output_cap)
 _BASH_DUP_HISTORY = 8
 _READ_LINE_CAP = 2000
 _EDIT_SNIPPET_CONTEXT = 2
@@ -202,8 +202,7 @@ MESH_TOOL_DEFS: list[dict[str, Any]] = [
             "can synthesize cross-host clues centrally. Use mode='worker' with a non-overlapping scope (SSH host "
             "or local directory; grants bash, read, edit, write, terminal; 35 turns) only for targeted multi-file "
             "implementation on an independent subsystem. Pass resume='<id>' with a focused follow-up prompt to "
-            "continue an earlier subagent on its warm conversation history (+20 turns, up to 2 resumes per id "
-            "from a separate resume budget)."
+            "continue an earlier subagent on its warm conversation history (+20 turns from a separate resume budget)."
         ),
         "parameters": {
             "type": "object",

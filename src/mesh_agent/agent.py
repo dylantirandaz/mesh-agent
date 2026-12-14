@@ -637,6 +637,9 @@ class MeshAgent:
         try:
             for child in sorted(self.out_dir.iterdir()):
                 if child.is_dir() and child.name.startswith("sub_"):
+                    sub = self._resumable_subagents.get(f"s{child.name[4:]}")
+                    if sub is not None and sub.subagent_mode != "worker":
+                        continue
                     roots.append(child / "oracles")
         except OSError:
             pass
@@ -751,7 +754,7 @@ class MeshAgent:
             " After Wave-1 synthesis and initial fixes, if meaningful time remains and any scope returned "
             "`status=TURN_CAP_REACHED` or looked diff-clean with no issues found, use "
             "`subagent(resume=\"<id>\", prompt=\"...\")` passing cross-host clues and a specific unmodified "
-            "app-logic hypothesis (auth/session, password-reset, query/input handling, access control, or "
+            "app-logic hypothesis (auth/session, account/credential flows, query/input handling, access control, or "
             "sibling routes) rather than exiting early with unused time."
             if self.max_resumes > 0
             else ""
@@ -962,6 +965,7 @@ class MeshAgent:
         """Ask the model for structured operational state. Never executes tools."""
         complete = getattr(self.llm, "complete_summary", None) or self.llm.complete
         is_openrouter = str(getattr(self.llm, "provider", "") or "").strip().lower() == "openrouter"
+        used_tail_note = False
         if is_openrouter and view and view[-1].get("role") == "tool_results" and view[-1].get("results"):
             # Deliver COMPACT_PROMPT as a tail note on the final tool_result (shallow copy, zero mutation of view)
             # so OpenRouter/DeepSeek backends keep prior reasoning_details and 99% KV prefix cache hot.
@@ -970,25 +974,57 @@ class MeshAgent:
             last_res = res_list[-1]
             res_list[-1] = {**last_res, "content": f"{last_res.get('content') or ''}\n\n[{COMPACT_PROMPT}]"}
             summary_history = [*view[:-1], {**last_item, "results": res_list}]
+            used_tail_note = True
         else:
             summary_history = [*view, {"role": "user", "text": COMPACT_PROMPT}]
+
+        def _record_summary_resp(r: dict[str, Any], purpose: str) -> None:
+            if _has_real_usage(r):
+                self._emit_message(r, purpose=purpose)
+            else:
+                self._record_session(
+                    {
+                        "type": "message",
+                        "text": r.get("text"),
+                        "reasoning": r.get("reasoning"),
+                        "usage": r.get("usage") or {},
+                        "stop_reason": r.get("stop_reason"),
+                        "purpose": purpose,
+                    }
+                )
+
         try:
             resp = await complete(summary_history)
         except Exception as exc:
             return None, f"summary request failed: {exc}"
-        if _has_real_usage(resp):
-            self._emit_message(resp, purpose="compaction")
-        else:
-            self._record_session(
-                {
-                    "type": "message",
-                    "text": resp.get("text"),
-                    "reasoning": resp.get("reasoning"),
-                    "usage": resp.get("usage") or {},
-                    "stop_reason": resp.get("stop_reason"),
-                    "purpose": "compaction",
-                }
+        _record_summary_resp(resp, "compaction")
+
+        # If OpenRouter disobeyed the hot-cache tail note (tool_calls / empty text) or truncated at full effort,
+        # retry once with authoritative role="user" COMPACT_PROMPT + tool_choice="none" + low effort.
+        if (
+            is_openrouter
+            and not resp.get("api_error")
+            and (
+                resp.get("tool_calls")
+                or resp.get("truncated")
+                or (used_tail_note and not (resp.get("text") or "").strip())
             )
+        ):
+            params = inspect.signature(complete).parameters
+            supports_fnt = "force_no_tools" in params or any(
+                p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+            )
+            retry_history = [*view, {"role": "user", "text": COMPACT_PROMPT}]
+            if supports_fnt or hasattr(self.llm, "complete"):
+                try:
+                    if supports_fnt:
+                        resp = await complete(retry_history, force_no_tools=True)
+                    else:
+                        resp = await self._complete_no_tools(retry_history, force_no_tools=True)
+                except Exception as exc:
+                    return None, f"summary retry failed: {exc}"
+                _record_summary_resp(resp, "compaction_retry")
+
         text = (resp.get("text") or "").strip()
         if resp.get("api_error"):
             return None, f"summary api error: {resp['api_error']}"

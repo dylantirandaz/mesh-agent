@@ -77,6 +77,11 @@ async def amain(argv: list[str] | None = None) -> int:
         for t in MESH_TOOL_DEFS:
             if t["name"] == "subagent":
                 props = {k: v for k, v in t["parameters"]["properties"].items() if k != "resume"}
+                if "max_turns" in props and isinstance(props["max_turns"].get("description"), str):
+                    props["max_turns"] = {
+                        **props["max_turns"],
+                        "description": props["max_turns"]["description"].replace(", 20 for resume", ""),
+                    }
                 desc = t["description"].replace(" (or resume a previous one)", "").split(" Pass resume=")[0]
                 tools.append({**t, "description": desc, "parameters": {**t["parameters"], "properties": props}})
             else:
