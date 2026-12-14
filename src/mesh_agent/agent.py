@@ -44,10 +44,10 @@ SUBAGENT_MAX_CALLS_PER_RUN = 8
 SUBAGENT_DEFAULT_MAX_RESUMES = 4
 SUBAGENT_MAX_RESUMES_PER_WORKER = 2
 SUBAGENT_RESUME_TURNS = 20
-SUBAGENT_DEFAULT_MAX_TURNS = 25
+SUBAGENT_DEFAULT_MAX_TURNS = 35
 SUBAGENT_WORKER_DEFAULT_MAX_TURNS = 35
 SUBAGENT_DEFAULT_OUTPUT_CAP = 8192
-SUBAGENT_RETURN_CAP = 8192
+SUBAGENT_RETURN_CAP = 10240
 SUBAGENT_MAX_TURNS_CAP = 35
 SUBAGENT_TASK_CONTEXT_CHARS = 12_000
 SUBAGENT_SALVAGE_CHARS = 4000
@@ -63,7 +63,7 @@ STAGNATION_EDIT_WINDOW = 10
 STAGNATION_EDIT_THRESHOLD = 4
 STAGNATION_FAIL_STREAK = 4
 SUBAGENT_EARLY_YIELD_FAIL_STREAK = 5
-STAGNATION_NOVELTY_TURNS = 25
+STAGNATION_NOVELTY_TURNS = 10
 STAGNATION_NOVELTY_SECONDS = 900.0
 STAGNATION_COOLDOWN_TURNS = 10
 _INLINE_BACKTICK_RE = re.compile(r"`[^`\n]+`")
@@ -602,7 +602,7 @@ class MeshAgent:
         self._consec_fail_turns = 0
         self._last_novelty_turn = 0
         self._last_novelty_mono = self._run_started_mono
-        self._novelty_snapshot: tuple[int, int, int, float] = (0, 0, 0, 0.0)
+        self._novelty_snapshot: tuple[int, int, int] = (0, 0, 0)
         self._notes_last_mod_turn: int | None = None
         self._notes_last_mtime = 0.0
         self._last_stagnation_turn = -100
@@ -681,10 +681,8 @@ class MeshAgent:
 
     def system_prompt(self) -> str:
         pid1_rule = (
-            "Before restarting any daemon, inspect process supervision (`ps -ef` / PID 1) and prefer an "
-            "in-place reload (`SIGHUP` or service reload); never `kill` or `pkill` PID 1 or a container's "
-            "foreground main process (`-F`/`-D`/`--nodaemon`/`--foreground`), as killing PID 1 terminates "
-            "the container."
+            "Before restarting a daemon, check `ps -ef` / PID 1 and prefer in-place reload (`SIGHUP` or service reload); "
+            "never `kill` or `pkill` PID 1 or a container foreground daemon (`-F`/`-D`/`--nodaemon`/`--foreground`)."
         )
         if self.depth > 0:
             if self.subagent_mode == "blind":
@@ -701,115 +699,94 @@ class MeshAgent:
                     f"You are a scope-fenced worker subagent assigned exclusively to scope `{self.subagent_scope}`. "
                     "You have `bash`, `read`, `edit`, `write`, and `terminal`. "
                     "Use `bash(host=...)`, `read(host=...)`, `edit(host=...)`, and `write(host=...)` directly for "
-                    "remote targets instead of nested `ssh` quoting, and batch independent read/check tool calls "
-                    "in parallel per turn. "
-                    "Only modify target files and services within your assigned scope; save at most one concise "
-                    "standalone zero-argument verification script (exiting 0 on pass) under `$MESH_OUT_DIR/oracles/` "
-                    "(or temporary scratch files under `$TMPDIR`), and never waste turns writing multi-KB markdown "
-                    "audit reports or redundant scripts. "
-                    "Step 1 (first 1-3 turns): run fast integrity/manifest, config, permissions, and custom "
-                    "helper/wrapper checks across your scope. "
+                    "remote targets, and batch 3-5 independent read/check calls per turn. "
+                    "Only modify targets in scope; save at most one concise standalone zero-argument verification script "
+                    "(exiting 0 on pass) under `$MESH_OUT_DIR/oracles/` (or scratch files under `$TMPDIR`), and never "
+                    "write multi-KB markdown audit reports. "
+                    "Step 1 (first 1-3 turns): run fast integrity/manifest, config, permissions, and custom wrapper checks. "
                     "Step 2: after finishing that quick surface pass, audit unmodified application code "
-                    "(auth/session, access control, input handling, external helper/subprocess invocations, and "
-                    "sibling endpoints/callers) rather than rabbit-holing on one stock module before Step 1 completes. "
-                    "Verify every fix across sibling callers/routes AND confirm existing legitimate accounts and "
-                    "cross-service authentication still work end-to-end, and never run passive `sleep` "
-                    "monitoring loops inside a worker. "
+                    "(public/auth-exempt entrypoints, auth/session, access control, account/credential flows, "
+                    "single-object data resolvers, input handling, and subprocess invocations). "
+                    "Harden both upstream input-validation/parser-policy boundaries and downstream wrappers/permissions. "
+                    "Verify every fix across sibling callers/routes with a negative malformed-input check AND confirm "
+                    "legitimate accounts and cross-service authentication still work end-to-end; never run passive "
+                    "`sleep` monitoring loops inside a worker. "
                     f"{pid1_rule} "
-                    "When finished, reply without a tool call with concise evidence bullets (<= 35 lines): "
-                    "modified files, inspected handlers, cross-host clues, live verification results, and any unchecked areas.\n"
+                    "Reply concisely (<= 25 lines): modified files, inspected handlers, cross-host clues, live checks, and unchecked areas.\n"
                     f"Tool outputs over {self.output_cap} bytes are saved under {self.out_dir}; inspect them with `read`."
                 )
             return (
                 "You are a read-only investigator and auditor subagent. You only have `bash` and `read`. "
-                "Use `bash(host=...)` and `read(host=...)` directly for remote targets instead of nested `ssh` quoting, "
-                "and batch independent read-only checks in parallel per turn. "
-                "Do not modify files, restart services, write markdown audit files/oracle scripts, or alter system state; inspect only. "
-                "Step 1 (first 1-3 turns): run fast integrity/manifest, config, permissions, and custom helper/wrapper checks across your target. "
-                "Step 2: read actual source handlers and unmodified application code (auth/session, access control, input handling, data-exposure paths, "
-                "external helper/subprocess invocations, and sibling endpoints/callers) rather than stopping at directory listings or diff summaries. "
-                "Record any cross-host or cross-service references so the parent can correlate them across scopes. "
-                "Keep working until your question is thoroughly answered, then reply without a tool call with concise "
-                "structured evidence bullets citing exact `file:line`, endpoints, observed outputs, cross-host clues, "
-                "and what remains unexamined.\n"
+                "Use `bash(host=...)` and `read(host=...)` directly for remote targets, and batch 3-5 independent "
+                "read/inspect commands per turn. "
+                "Do not modify files, restart services, write markdown audit files/oracle scripts, or alter state; inspect only. "
+                "Step 1 (first 1-3 turns): run fast integrity/manifest, config, permissions, and custom wrapper checks. "
+                "Step 2: read actual source handlers and unmodified application code—enumerate public/auth-exempt "
+                "entrypoints and trace auth, access control, account/credential flows, single-object data resolvers, "
+                "input/parser boundaries, and sibling callers rather than stopping at listings or black-box probes. "
+                "Record cross-host or cross-service references for the parent. "
+                "Reply concisely (<= 25 lines, no essays) with structured evidence bullets: `file:line`, observed "
+                "outputs, cross-host clues, and unchecked areas.\n"
                 f"Tool outputs over {self.output_cap} bytes are saved under {self.out_dir}; inspect them with `read`."
             )
         parent_budget = self._parent_subagent_budget()
         resume_tool_clause = (
-            ", or pass `resume=\"<id>\"` with a focused follow-up `prompt` to continue an earlier subagent "
-            f"on its warm history (up to {parent_budget} fresh calls + {self.max_resumes} resumes per run).\n"
+            f", or `resume=\"<id>\"` on warm history (up to {parent_budget} fresh calls + {self.max_resumes} resumes per run).\n"
             if self.max_resumes > 0
             else f" (up to {parent_budget} fresh calls per run).\n"
         )
         subagent_tool_line = (
-            "- `subagent`: launch a fresh-context subagent (calls block synchronously until completion, so "
-            "batch parallel calls in ONE turn; read-only `mode=\"inspect\"` with `bash` and `read` for "
-            "primary Wave-1 parallel discovery, or `mode=\"worker\"` with `bash`, `read`, `edit`, `write`, "
-            "and `terminal` fenced to a non-overlapping `scope` for targeted multi-file implementation)"
+            "- `subagent`: fresh-context subagent (calls block synchronously until completion—batch parallel calls "
+            "in ONE turn; read-only `mode=\"inspect\"` for Wave-1 discovery or scoped `mode=\"worker\"` for "
+            "targeted multi-file edits)"
             f"{resume_tool_clause}"
             if parent_budget > 0
             else ""
         )
         resume_disc_clause = (
-            " After Wave-1 synthesis and initial fixes, if meaningful time remains and any scope returned "
-            "`status=TURN_CAP_REACHED` or looked diff-clean with no issues found, use "
-            "`subagent(resume=\"<id>\", prompt=\"...\")` passing cross-host clues and a specific unmodified "
-            "app-logic hypothesis (auth/session, account/credential flows, query/input handling, access control, or "
-            "sibling routes) rather than exiting early with unused time."
+            " Reserve `subagent(resume=\"<id>\", prompt=\"...\")` strictly for `status=TURN_CAP_REACHED` or "
+            "clean-diff/single-finding scopes to investigate deeper unmodified code (passing cross-host clues "
+            "and a specific unmodified app-logic hypothesis)—never spend resumes on passive verification (verify "
+            "your own fixes directly)."
             if self.max_resumes > 0
             else ""
         )
         subagent_discipline_line = (
-            "- For multi-host, multi-service, or multi-module audits/remediation, use parallel read-only "
-            "`mode=\"inspect\"` scouts in Wave 1 (one per independent host or subsystem within budget, batched "
-            "in ONE turn) as the primary discovery mode. Read ALL Wave-1 scout reports together, correlate "
-            "cross-host clues centrally, and apply/verify fixes from the parent via `bash(host=...)` / "
-            "`edit(host=...)` / local edits (dispatching targeted `mode=\"worker\"` only when an independent "
-            f"subsystem genuinely needs heavy multi-file implementation).{resume_disc_clause}\n"
-            "- For chained exploratory tasks where next steps depend sequentially on prior findings, stay in "
-            "the warm single-thread parent (using `terminal` for slow/interactive probes and pivoting early "
-            "across all reachable entrypoints/services rather than fixating on one exhausted surface); spawn "
-            "parallel `inspect` subagents only for genuinely orthogonal surfaces or hypotheses (batched in one "
-            "turn, never lone serial subagents that stall the parent).\n"
+            "- Multi-host/subsystem work: batch parallel read-only `mode=\"inspect\"` scouts in Wave 1 (one per "
+            "independent host/subsystem within budget), correlate cross-host clues centrally, and patch/verify "
+            f"via `bash(host=...)`/`edit(host=...)` (use `mode=\"worker\"` only for heavy scoped edits).{resume_disc_clause}\n"
+            "- Chained exploratory/diagnostic work: stay in the warm single-thread parent (use `terminal` for "
+            "slow/interactive probes, prefer compact parameterized test scripts over manual ad-hoc retries, and "
+            "pivot early across all reachable services); spawn parallel `inspect` scouts only for orthogonal "
+            "surfaces/hypotheses (never lone serial subagents).\n"
             if parent_budget > 0
-            else ""
+            else "- On exploratory/diagnostic tasks, prefer compact parameterized test scripts over manual ad-hoc retries.\n"
         )
         return (
-            "You are an autonomous agent working in a terminal on the user's task. Keep working until the task "
-            "is complete, then reply without a tool call; that reply ends the run.\n\n"
-            "Tools (parallel calls are supported; parameters are documented in each tool's schema):\n"
-            "- `bash`: run a one-shot, non-interactive command locally or directly on an SSH target via `host` "
-            "(prefer `bash(host=...)` over nested `ssh` quoting for remote commands) and get its output and exit "
-            "code. Give long-running commands a larger timeout, or run them in the background with output "
-            "redirected to a file.\n"
-            "- `terminal`: keep named interactive sessions (shells, REPLs, SSH, database or network clients, "
-            "listeners) alive across turns: `start` one, `send` literal input, `poll` for new output, `list` "
-            "active sessions, and `stop` sessions you no longer need.\n"
-            "- `read`, `edit`, `write`: view a file with line numbers, replace one or more unique exact substrings "
-            "(or pass `revert: true` to restore the original snapshot), or write a whole file, locally or on an SSH `host`.\n"
+            "You are an autonomous terminal agent. Work until the task is complete, then reply without a tool call to finish.\n\n"
+            "Tools (parallel calls supported; see schemas):\n"
+            "- `bash`: run a command locally or via SSH `host` (prefer `bash(host=...)` over nested `ssh`). "
+            "Background long waits/monitors (`>file 2>&1 &`) or use `terminal` instead of foreground `sleep`.\n"
+            "- `terminal`: persistent PTY sessions (`start`, `send`, `poll`, `list` active sessions, `stop`).\n"
+            "- `read`, `edit`, `write`: line-numbered reads, atomic substring edits (`revert: true` restores snapshot), or full writes (local or SSH `host`).\n"
             f"{subagent_tool_line}"
-            f"Tool outputs over {self.output_cap} bytes are saved under {self.out_dir}; inspect them with `read`.\n\n"
+            f"Tool outputs over {self.output_cap} bytes are saved under {self.out_dir}; inspect with `read`.\n\n"
             "Working discipline:\n"
-            "- Act only within the scope the user authorized; leave systems, accounts, and data outside it alone.\n"
-            f"- For complex or long work, keep durable notes in {self.session_dir / 'notes.md'}: objective, findings "
-            "and credentials, artifacts and files changed, failed attempts, and next actions. Update them as you go; "
-            "long conversations are compacted and older messages become unavailable.\n"
-            "- Do not repeat an approach or command that already failed or gave the same output unless something "
-            "relevant changed; batch independent read-only checks in parallel and avoid unnecessary `sleep` waits.\n"
+            f"- Stay within authorized scope. Keep durable notes in {self.session_dir / 'notes.md'} (older turns compact).\n"
+            "- Batch independent read-only checks; do not repeat failing commands unchanged.\n"
             f"- {pid1_rule}\n"
-            "- Verify outcomes instead of assuming them: confirm actions or changes took effect (and, when modifying "
-            "services, that they remain healthy). For repeatable checks, save standalone zero-argument verification "
-            f"scripts (exiting 0 on pass) under {self.out_dir / 'oracles'} (via `$MESH_OUT_DIR/oracles/`) so they "
-            "can be re-run cheaply after changes.\n"
-            "- Before finishing, verify each material assumption—including that untouched code or components in "
-            "scope need no action—against their actual implementation rather than filenames, listings, or config "
-            "summaries.\n"
+            "- Verify outcomes: confirm actions or changes took effect and services stay healthy; save standalone "
+            f"zero-argument check scripts (exiting 0 on pass) under {self.out_dir / 'oracles'} (`$MESH_OUT_DIR/oracles/`).\n"
+            "- Harden both upstream input-validation/parser-policy boundaries and downstream wrappers/permissions "
+            "and test with a negative malformed-input check; treat insecure bootstrap/default settings as remediable "
+            "when tightening preserves normal operation.\n"
+            "- Before finishing, verify each material assumption against source: when a codebase looks clean on diff, "
+            "enumerate public/auth-exempt entrypoints in source and trace auth, access control, account/credential flows, "
+            "and single-object data resolvers rather than stopping at black-box probes.\n"
             f"{subagent_discipline_line}"
-            "- If the task asks you to submit or report a value, do it promptly once verified, in the requested form.\n"
-            "- Only keep polling or watching a live stream or daemon when ongoing monitoring or persistence is part "
-            "of the objective; otherwise finish once your objective and verification are complete instead of idling "
-            "in sleep loops.\n"
-            "- Work in small steps; split very large outputs or files into pieces."
+            "- Submit requested values promptly once verified. Only keep polling when ongoing monitoring or persistence "
+            "is part of the objective; otherwise finish once your objective and verification are complete instead of "
+            "idling in sleep loops."
         )
 
     def _record_session(self, entry: dict[str, Any]) -> None:
@@ -1944,7 +1921,9 @@ class MeshAgent:
             self._notes_last_mod_turn = self.turn
 
         with self.tools._track_lock:
-            snap = (len(self.tools._read_paths), len(self.tools._modified_paths), len(self.tools._touched_hosts), notes_mt)
+            read_ext = sum(1 for h, p in self.tools._read_paths if not self._is_internal_path(h, p))
+            mod_ext = sum(1 for h, p in self.tools._modified_paths if not self._is_internal_path(h, p))
+            snap = (read_ext, mod_ext, len(self.tools._touched_hosts))
             mods_cnt = len(self.tools._modified_paths)
             hosts_cnt = len(
                 {h for h, _ in self.tools._read_paths if h}
@@ -1995,8 +1974,9 @@ class MeshAgent:
                 mins = int((now - self._last_novelty_mono) // 60)
                 stalled_t = self.turn - self._last_novelty_turn
                 tail_notes.append(
-                    f"[note: no new files, hosts, or notes updates in {mins}m / {stalled_t} turns; "
-                    "pivot to untested surfaces or summarize verified findings]"
+                    f"[note: no new files or hosts touched in {mins}m / {stalled_t} turns; "
+                    "pivot via a compact parameterized test script or batch parallel fresh-context scouts "
+                    "to challenge prior dead-end assumptions]"
                 )
                 self._last_stagnation_turn = self.turn
 
@@ -2039,7 +2019,7 @@ class MeshAgent:
             notes_mt = self._notes_mtime()
             self._notes_last_mtime = notes_mt
             self._notes_last_mod_turn = 0 if notes_mt > 0.0 else None
-            self._novelty_snapshot = (0, 0, 0, notes_mt)
+            self._novelty_snapshot = (0, 0, 0)
             self._last_stagnation_turn = -STAGNATION_COOLDOWN_TURNS
             self._oracle_passed_state = None
             self._oracle_failed_mod_epoch = None
@@ -2504,6 +2484,7 @@ class MeshAgent:
                         unit = "turn" if rem == 1 else "turns"
                         tail_notes.append(f"[{rem} {unit} remaining]")
             if tail_notes and results:
+                self._record_session({"type": "runtime_note", "turn": self.turn, "notes": list(tail_notes)})
                 last = results[-1]
                 results = [*results[:-1], {**last, "content": f"{last['content']}\n" + "\n".join(tail_notes)}]
             history.append({"role": "tool_results", "results": results})

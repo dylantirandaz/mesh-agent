@@ -107,20 +107,20 @@ async def test_v096_defaults_8kb_unclipped_handoff_and_two_resumes_per_id(tmp_pa
     monkeypatch.delenv("MESH_MAX_RESUMES_PER_WORKER", raising=False)
     monkeypatch.delenv("MESH_SUBAGENT_OUTPUT_CAP", raising=False)
 
-    assert __version__ == "0.9.6-rc2"
-    assert SUBAGENT_DEFAULT_MAX_TURNS == 25
+    assert __version__ == "0.9.7-rc1"
+    assert SUBAGENT_DEFAULT_MAX_TURNS == 35
     assert SUBAGENT_WORKER_DEFAULT_MAX_TURNS == 35
     assert SUBAGENT_DEFAULT_OUTPUT_CAP == 8192
     assert BLIND_FALSIFY_OUTPUT_CAP == 8192
-    assert SUBAGENT_RETURN_CAP == 8192
+    assert SUBAGENT_RETURN_CAP == 10240
     assert SUBAGENT_DEFAULT_MAX_RESUMES == 4
     assert SUBAGENT_MAX_RESUMES_PER_WORKER == 2
 
-    # 6KB scout report returns UNCLIPPED inline (no 4KB truncation!), while 10KB report spills cleanly.
+    # 6KB scout report returns UNCLIPPED inline, while 12KB report spills cleanly.
     report_6k = "\n".join(f"finding {i:03d}: /srv/app/h_{i}.py line {i + 10} verified ok" for i in range(105))
-    assert 5000 < len(report_6k.encode("utf-8")) < 8192
-    report_10k = "\n".join(f"detail {i:03d}: /srv/big/mod_{i}.py line {i + 20} extended output" for i in range(180))
-    assert len(report_10k.encode("utf-8")) > 9500
+    assert 5000 < len(report_6k.encode("utf-8")) < 10240
+    report_10k = "\n".join(f"detail {i:03d}: /srv/big/mod_{i}.py line {i + 20} extended output" for i in range(215))
+    assert len(report_10k.encode("utf-8")) > 11_000
 
     seen_res: list[dict[str, dict[str, Any]]] = []
 
@@ -268,7 +268,7 @@ async def test_subagent_files_modified_counts_both_local_and_remote_edits(tmp_pa
 def test_v096_prompts_and_schema_hygiene(tmp_path):
     sub_def = next(t for t in MESH_TOOL_DEFS if t["name"] == "subagent")
     assert "primary Wave-1 parallel discovery mode" in sub_def["description"]
-    assert "default 25 for inspect, 35 for worker" in sub_def["parameters"]["properties"]["max_turns"]["description"]
+    assert "default 35 for inspect/worker" in sub_def["parameters"]["properties"]["max_turns"]["description"]
 
     parent_p = MeshAgent(llm=object(), emit=lambda _: None, session_dir=tmp_path / "p").system_prompt()
     inspect_p = MeshAgent(llm=object(), emit=lambda _: None, session_dir=tmp_path / "i", depth=1, subagent_id="s1").system_prompt()

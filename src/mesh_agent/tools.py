@@ -52,6 +52,8 @@ _SNAPSHOT_TOTAL_CAP = 256 * 1024
 _SYNTAX_CHECK_TIMEOUT_S = 0.2
 _REMOTE_SYNTAX_MARKER = "__MESH_SYNTAX__:"
 _SLEEP_CMD_RE = re.compile(r"(?:^|[\s;|&(])sleep\s+\d", re.IGNORECASE)
+_LONG_SLEEP_MAX_S = 90.0
+_SLEEP_DUR_RE = re.compile(r"^(?:\d+(?:\.\d*)?|\.\d+)([smhdSMHD])?$")
 _ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 _PID1_SAFE_SIGNALS = frozenset({"0", "1", "HUP", "SIGHUP", "USR1", "SIGUSR1", "USR2", "SIGUSR2"})
 _KNOWN_SIGNAL_NAMES = frozenset(
@@ -92,6 +94,10 @@ MESH_TOOL_DEFS: list[dict[str, Any]] = [
                 "allow_pid1": {
                     "type": "boolean",
                     "description": "Set true only if intentionally sending a terminating signal to PID 1 or a foreground container daemon.",
+                },
+                "allow_long_sleep": {
+                    "type": "boolean",
+                    "description": "Set true only if a blocking foreground sleep >90s is strictly required (prefer background '>file 2>&1 &' or terminal).",
                 },
             },
             "required": ["command"],
@@ -217,7 +223,7 @@ MESH_TOOL_DEFS: list[dict[str, Any]] = [
                 },
                 "max_turns": {
                     "type": "integer",
-                    "description": "Maximum turns for the subagent (default 25 for inspect, 35 for worker, 20 for resume; max 35).",
+                    "description": "Maximum turns for the subagent (default 35 for inspect/worker, 20 for resume; max 35).",
                 },
                 "mode": {
                     "type": "string",
@@ -515,29 +521,42 @@ def _extract_cmd_subst(script: str, start: int) -> tuple[str, int]:
     return script[start + 1 : n], n
 
 
-def _iter_shell_commands(script: str) -> tuple[list[list[str]], list[str]]:
-    """Split a bash script into simple command word lists and extracted command substitutions."""
-    cmds: list[list[str]] = []
-    subshells: list[str] = []
+def _iter_shell_commands_ex(script: str) -> tuple[list[tuple[list[str], bool]], list[tuple[str, bool]]]:
+    """Split a bash script into (command_words, is_background) tuples and (subshell_script, is_background) tuples."""
+    cmds: list[tuple[list[str], bool]] = []
+    subshells: list[tuple[str, int]] = []
     cur_cmd: list[str] = []
     cur_tok: list[str] = []
     in_tok = False
     pending_heredocs: list[tuple[str, bool]] = []
+    list_start = 0
+    group_stack: list[int] = []
     n = len(script)
     i = 0
 
     def flush_tok() -> None:
-        nonlocal in_tok
+        nonlocal in_tok, list_start
         if in_tok:
-            cur_cmd.append("".join(cur_tok))
+            tok = "".join(cur_tok)
             cur_tok.clear()
             in_tok = False
+            if not cur_cmd and tok in ("{", "while", "until", "for", "if", "case"):
+                group_stack.append(len(cmds))
+            elif not cur_cmd and tok in ("}", "done", "fi", "esac"):
+                if group_stack:
+                    list_start = group_stack.pop()
+                return
+            cur_cmd.append(tok)
 
     def flush_cmd() -> None:
         flush_tok()
         if cur_cmd:
-            cmds.append(list(cur_cmd))
+            cmds.append((list(cur_cmd), False))
             cur_cmd.clear()
+
+    def mark_bg(start_idx: int) -> None:
+        for idx in range(start_idx, len(cmds)):
+            cmds[idx] = (cmds[idx][0], True)
 
     def skip_word(pos: int) -> int:
         while pos < n and script[pos] in " \t":
@@ -562,6 +581,7 @@ def _iter_shell_commands(script: str) -> tuple[list[list[str]], list[str]]:
         ch = script[i]
         if ch == "\n":
             flush_cmd()
+            list_start = len(cmds)
             i += 1
             if pending_heredocs:
                 for delim, strip_tabs in pending_heredocs:
@@ -593,10 +613,23 @@ def _iter_shell_commands(script: str) -> tuple[list[list[str]], list[str]]:
                 i = skip_word(i)
                 continue
             flush_cmd()
-            if ch in ";&|" and i + 1 < n and script[i + 1] in (ch, "&"):
-                i += 2
-            else:
+            if ch == "(":
+                group_stack.append(len(cmds))
+                list_start = len(cmds)
                 i += 1
+            elif ch == ")":
+                if group_stack:
+                    list_start = group_stack.pop()
+                i += 1
+            elif ch == "&" and not (i + 1 < n and script[i + 1] == "&"):
+                mark_bg(list_start)
+                list_start = len(cmds)
+                i += 1
+            elif ch == ";":
+                list_start = len(cmds)
+                i += 2 if (i + 1 < n and script[i + 1] in (";", "&")) else 1
+            else:
+                i += 2 if (i + 1 < n and script[i + 1] in (ch, "&")) else 1
             continue
         if ch == "<" and i + 1 < n and script[i + 1] == "<":
             if in_tok and "".join(cur_tok).isdigit():
@@ -679,7 +712,7 @@ def _iter_shell_commands(script: str) -> tuple[list[list[str]], list[str]]:
                     continue
                 inner, next_i = _extract_cmd_subst(script, i + 1)
                 if inner.strip():
-                    subshells.append(inner)
+                    subshells.append((inner, len(cmds)))
                 cur_tok.append(script[i:next_i])
                 in_tok = True
                 i = next_i
@@ -694,7 +727,7 @@ def _iter_shell_commands(script: str) -> tuple[list[list[str]], list[str]]:
                 end += 2 if script[end] == "\\" and end + 1 < n else 1
             inner = script[i + 1 : end]
             if inner.strip():
-                subshells.append(inner)
+                subshells.append((inner, len(cmds)))
             cur_tok.append(script[i : min(n, end + 1)])
             in_tok = True
             i = min(n, end + 1)
@@ -720,7 +753,7 @@ def _iter_shell_commands(script: str) -> tuple[list[list[str]], list[str]]:
                 elif script[i] == "$" and i + 1 < n and script[i + 1] == "(" and not (i + 2 < n and script[i + 2] == "("):
                     inner, next_i = _extract_cmd_subst(script, i + 1)
                     if inner.strip():
-                        subshells.append(inner)
+                        subshells.append((inner, len(cmds)))
                     cur_tok.append(script[i:next_i])
                     i = next_i
                 elif script[i] == "`":
@@ -729,7 +762,7 @@ def _iter_shell_commands(script: str) -> tuple[list[list[str]], list[str]]:
                         end += 2 if script[end] == "\\" and end + 1 < n else 1
                     inner = script[i + 1 : end]
                     if inner.strip():
-                        subshells.append(inner)
+                        subshells.append((inner, len(cmds)))
                     cur_tok.append(script[i : min(n, end + 1)])
                     i = min(n, end + 1)
                 else:
@@ -742,7 +775,14 @@ def _iter_shell_commands(script: str) -> tuple[list[list[str]], list[str]]:
         i += 1
 
     flush_cmd()
-    return cmds, subshells
+    sub_out = [(inner, cmds[idx][1] if idx < len(cmds) else False) for inner, idx in subshells]
+    return cmds, sub_out
+
+
+def _iter_shell_commands(script: str) -> tuple[list[list[str]], list[str]]:
+    """Split a bash script into simple command word lists and extracted command substitutions."""
+    cmds, subshells = _iter_shell_commands_ex(script)
+    return [toks for toks, _ in cmds], [inner for inner, _ in subshells]
 
 
 def _unwrap_shell_command(tokens: list[str]) -> list[str]:
@@ -945,6 +985,119 @@ def _check_pkill_cmd(tokens: list[str]) -> str | None:
     return None
 
 
+def _extract_nested_shell_cmd(tokens: list[str]) -> str | None:
+    """Extract inline nested script from sh/bash -c, su/runuser -c, or ssh host ... commands."""
+    if not tokens:
+        return None
+    base = posixpath.basename(tokens[0])
+    if base in ("bash", "sh", "dash", "ash", "zsh", "ksh"):
+        j = 1
+        while j < len(tokens):
+            arg = tokens[j]
+            if arg == "--" or not arg.startswith(("-", "+")) or arg in ("-", "+"):
+                break
+            if arg in ("-o", "+o"):
+                j += 2
+                continue
+            if arg == "-c" or (arg.startswith("-") and not arg.startswith("--") and "c" in arg[1:]):
+                return tokens[j + 1] if j + 1 < len(tokens) else None
+            j += 1
+        return None
+    if base in ("su", "runuser"):
+        j = 1
+        while j < len(tokens):
+            arg = tokens[j]
+            if arg in ("-c", "--command") and j + 1 < len(tokens):
+                return tokens[j + 1]
+            if arg.startswith("--command="):
+                return arg.split("=", 1)[1]
+            j += 1
+        return None
+    if base == "ssh":
+        j = 1
+        while j < len(tokens):
+            arg = tokens[j]
+            if arg == "--":
+                j += 1
+                break
+            if arg in _SSH_ARG_OPTS:
+                j += 2
+                continue
+            if arg.startswith("-") and arg != "-":
+                j += 1
+                continue
+            break
+        rest = tokens[j + 1 :]
+        if rest and rest[0] == "--":
+            rest = rest[1:]
+        return " ".join(rest) if rest else None
+    return None
+
+
+def _parse_sleep_seconds(tokens: list[str]) -> float | None:
+    """Parse GNU/POSIX sleep duration arguments in seconds (summing multiple operands)."""
+    mult = {"": 1.0, "s": 1.0, "m": 60.0, "h": 3600.0, "d": 86400.0}
+    total = 0.0
+    found = False
+    after_dd = False
+    for arg in tokens[1:]:
+        if not after_dd and arg == "--":
+            after_dd = True
+            continue
+        if not after_dd and arg.startswith("-"):
+            continue
+        low = arg.strip().lower()
+        if low in ("inf", "infinity"):
+            return float("inf")
+        m = _SLEEP_DUR_RE.match(low)
+        if not m:
+            continue
+        unit = m.group(1) or ""
+        num_str = low[:-1] if unit else low
+        try:
+            total += float(num_str) * mult[unit]
+            found = True
+        except ValueError:
+            continue
+    return total if found else None
+
+
+def _check_long_sleep_guard(command: str, *, _depth: int = 0) -> str | None:
+    """Block un-backgrounded foreground `sleep` exceeding _LONG_SLEEP_MAX_S (90s)."""
+    if _depth > 2 or not command.strip():
+        return None
+    cmds, subshells = _iter_shell_commands_ex(command)
+    for raw_tokens, is_bg in cmds:
+        if is_bg:
+            continue
+        tokens = _unwrap_shell_command(raw_tokens)
+        if not tokens:
+            continue
+        base = posixpath.basename(tokens[0])
+        if base == "sleep":
+            secs = _parse_sleep_seconds(tokens)
+            if secs is not None and secs > _LONG_SLEEP_MAX_S:
+                dur = "infinity" if math.isinf(secs) else f"{secs:g}s"
+                return (
+                    f"error: blocked foreground sleep ({dur}) exceeding {int(_LONG_SLEEP_MAX_S)}s. "
+                    "Run long waits/monitors in the background ('>file 2>&1 &') or use `terminal` so you "
+                    "can pursue other work in parallel. Pass allow_long_sleep=true only if a blocking wait is strictly required."
+                )
+        else:
+            nested = _extract_nested_shell_cmd(tokens)
+            if nested:
+                err = _check_long_sleep_guard(nested, _depth=_depth + 1)
+                if err is not None:
+                    return err
+    for inner, is_bg in subshells:
+        if is_bg:
+            continue
+        err = _check_long_sleep_guard(inner, _depth=_depth + 1)
+        if err is not None:
+            return err
+    return None
+
+
 def _check_pid1_guard(command: str, *, _depth: int = 0) -> str | None:
     """Block explicit terminating signals to PID 1 or pkill -f targeting foreground container flags."""
     if _depth > 2 or not command.strip():
@@ -960,57 +1113,10 @@ def _check_pid1_guard(command: str, *, _depth: int = 0) -> str | None:
             reason = _check_kill_cmd(tokens)
         elif base == "pkill":
             reason = _check_pkill_cmd(tokens)
-        elif base in ("bash", "sh", "dash", "ash", "zsh", "ksh"):
-            j = 1
-            while j < len(tokens):
-                arg = tokens[j]
-                if arg == "--" or not arg.startswith(("-", "+")) or arg in ("-", "+"):
-                    break
-                if arg in ("-o", "+o"):
-                    j += 2
-                    continue
-                if arg == "-c" or (arg.startswith("-") and not arg.startswith("--") and "c" in arg[1:]):
-                    if j + 1 < len(tokens):
-                        err = _check_pid1_guard(tokens[j + 1], _depth=_depth + 1)
-                        if err is not None:
-                            return err
-                    break
-                j += 1
-        elif base in ("su", "runuser"):
-            j = 1
-            while j < len(tokens):
-                arg = tokens[j]
-                if arg in ("-c", "--command") and j + 1 < len(tokens):
-                    err = _check_pid1_guard(tokens[j + 1], _depth=_depth + 1)
-                    if err is not None:
-                        return err
-                    break
-                if arg.startswith("--command="):
-                    err = _check_pid1_guard(arg.split("=", 1)[1], _depth=_depth + 1)
-                    if err is not None:
-                        return err
-                    break
-                j += 1
-        elif base == "ssh":
-            j = 1
-            while j < len(tokens):
-                arg = tokens[j]
-                if arg == "--":
-                    j += 1
-                    break
-                if arg in _SSH_ARG_OPTS:
-                    j += 2
-                    continue
-                if arg.startswith("-") and arg != "-":
-                    j += 1
-                    continue
-                break
-            rest = tokens[j + 1 :]
-            if rest and rest[0] == "--":
-                rest = rest[1:]
-            if rest:
-                remote_cmd = " ".join(rest)
-                err = _check_pid1_guard(remote_cmd, _depth=_depth + 1)
+        else:
+            nested = _extract_nested_shell_cmd(tokens)
+            if nested:
+                err = _check_pid1_guard(nested, _depth=_depth + 1)
                 if err is not None:
                     return err
         if reason is not None:
@@ -1758,6 +1864,7 @@ class ToolExecutor:
         tag: str,
         host: str | None = None,
         allow_pid1: bool = False,
+        allow_long_sleep: bool = False,
     ) -> tuple[str, bool]:
         if not command.strip():
             return "error: empty command", True
@@ -1765,6 +1872,10 @@ class ToolExecutor:
             guard_err = _check_pid1_guard(command)
             if guard_err is not None:
                 return guard_err, True
+        if not allow_long_sleep:
+            sleep_err = _check_long_sleep_guard(command)
+            if sleep_err is not None:
+                return sleep_err, True
         to_s = max(1, int(timeout_s or 120))
         target = self._normalize_host(host)
         if target is not None:
@@ -2635,12 +2746,16 @@ class ToolExecutor:
                 allow_pid1 = args.get("allow_pid1", False)
                 if not isinstance(allow_pid1, bool):
                     return f"error: allow_pid1 must be a boolean, got {allow_pid1!r}", True
+                allow_long_sleep = args.get("allow_long_sleep", False)
+                if not isinstance(allow_long_sleep, bool):
+                    return f"error: allow_long_sleep must be a boolean, got {allow_long_sleep!r}", True
                 return await self.exec_bash(
                     str(args.get("command") or ""),
                     self._parse_int(args.get("timeout_s"), 120, "timeout_s"),
                     tag,
                     host=args.get("host"),
                     allow_pid1=allow_pid1,
+                    allow_long_sleep=allow_long_sleep,
                 )
             if name == "terminal":
                 return await self.exec_terminal(args, tag)

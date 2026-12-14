@@ -250,10 +250,10 @@ async def test_local_read_dedup_and_invalidation(tmp_path):
 
 async def test_subagent_return_cap_per_worker_resume_cap_and_p2_nits(tmp_path, monkeypatch):
     monkeypatch.delenv("MESH_MAX_RESUMES_PER_WORKER", raising=False)
-    assert SUBAGENT_DEFAULT_MAX_TURNS == 25
+    assert SUBAGENT_DEFAULT_MAX_TURNS == 35
     assert SUBAGENT_DEFAULT_OUTPUT_CAP == 8192
     assert BLIND_FALSIFY_OUTPUT_CAP == 8192
-    assert SUBAGENT_RETURN_CAP == 8192
+    assert SUBAGENT_RETURN_CAP == 10240
     assert SUBAGENT_NOTES_TAIL_CHARS == 2000
 
     # P2 nit: "no regression" must not be misflagged as a conflict.
@@ -284,10 +284,10 @@ async def test_subagent_return_cap_per_worker_resume_cap_and_p2_nits(tmp_path, m
     assert "resume" not in sub_def["parameters"]["properties"]
     assert "(or resume a previous one)" not in sub_def["description"]
 
-    # Subagent return cap (<=8KB + spill file) and per-worker resume limit (explicit 1/1 for s1, while s2 can still resume).
+    # Subagent return cap (<=10KB + spill file) and per-worker resume limit (explicit 1/1 for s1, while s2 can still resume).
     monkeypatch.undo()
-    big_report = "\n".join(f"finding {i}: path=/srv/mod_{i}/handler.py detail={i * 19:x} verified" for i in range(200))
-    assert len(big_report.encode("utf-8")) > 10_000
+    big_report = "\n".join(f"finding {i}: path=/srv/mod_{i}/handler.py detail={i * 19:x} verified" for i in range(220))
+    assert len(big_report.encode("utf-8")) > 11_000
     seen_parent_results: list[dict[str, dict[str, Any]]] = []
 
     class CapResumeLLM:
@@ -619,11 +619,11 @@ async def test_stagnation_nudges_time_budget_early_yield_and_runtime_header(tmp_
 
 
 def test_v095_version_schema_and_prompt_hygiene(tmp_path):
-    assert __version__ == "0.9.6-rc2"
+    assert __version__ == "0.9.7-rc1"
     sub_def = next(t for t in MESH_TOOL_DEFS if t["name"] == "subagent")
     assert "Calls block synchronously until completion" in sub_def["description"]
     assert "already-exhausted surfaces to skip" in sub_def["description"]
-    assert "default 25 for inspect" in sub_def["parameters"]["properties"]["max_turns"]["description"]
+    assert "default 35 for inspect/worker" in sub_def["parameters"]["properties"]["max_turns"]["description"]
 
     parent_p = MeshAgent(llm=object(), emit=lambda _: None, session_dir=tmp_path / "p").system_prompt()
     worker_p = MeshAgent(
@@ -646,7 +646,7 @@ def test_v095_version_schema_and_prompt_hygiene(tmp_path):
     assert "calls block synchronously until completion" in parent_p
     assert "Step 1 (first 1-3 turns):" in worker_p
     assert "cross-service authentication still work end-to-end" in worker_p
-    assert "<= 35 lines" in worker_p and "Step 1 (first 1-3 turns):" in inspect_p
+    assert "<= 25 lines" in worker_p and "Step 1 (first 1-3 turns):" in inspect_p
 
 
 async def test_worker_oracle_replay_timeout_and_fail_streak_novelty_nudges(tmp_path, monkeypatch):
@@ -698,7 +698,7 @@ async def test_worker_oracle_replay_timeout_and_fail_streak_novelty_nudges(tmp_p
         0,
         nov_notes,
     )
-    assert any("no new files, hosts, or notes updates in 16m / 30 turns" in n for n in nov_notes)
+    assert any("no new files or hosts touched in 16m / 30 turns" in n for n in nov_notes)
 
 
 async def test_append_only_prefix_below_threshold_and_parent_12kb_bash_cap(tmp_path):
