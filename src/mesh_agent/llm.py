@@ -46,6 +46,7 @@ _OVERFLOW_MARKERS = (
     "exceeds the maximum",
     "token count",
 )
+_INPUT_CONTEXT_MARKERS = ("context", "input length", "prompt", "messages", "too long")
 _GOOGLE_THINKING_LEVELS = {
     "minimal": "MINIMAL",
     "low": "LOW",
@@ -248,10 +249,13 @@ def _openrouter_msg_chars(msgs: list[dict[str, Any]]) -> int:
 
 
 def _should_retry_without_default_max_tokens(err_text: str, msg_chars: int) -> bool:
+    low = err_text.lower()
+    mentions_max_tok = "max_tokens" in low or "max_completion_tokens" in low
+    if mentions_max_tok and not any(k in low for k in _INPUT_CONTEXT_MARKERS):
+        return True
     if is_context_overflow_text(err_text):
         return msg_chars < 160_000
-    low = err_text.lower()
-    return "max_tokens" in low or "max_completion_tokens" in low
+    return False
 
 
 def _merge_user_turns(msgs: list[dict[str, Any]], key: str) -> list[dict[str, Any]]:
@@ -276,6 +280,10 @@ def _merge_user_turns(msgs: list[dict[str, Any]], key: str) -> list[dict[str, An
 
 def is_context_overflow_text(text: str | None) -> bool:
     lower = (text or "").lower()
+    if ("max_tokens" in lower or "max_completion_tokens" in lower) and not any(
+        k in lower for k in _INPUT_CONTEXT_MARKERS
+    ):
+        return False
     return any(k in lower for k in _OVERFLOW_MARKERS)
 
 

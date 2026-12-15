@@ -590,7 +590,7 @@ async def test_resume_budget_lock_safety_double_resume_scope_collision_and_cli_c
 def test_v094_prompt_upgrades_and_version(tmp_path, monkeypatch):
     monkeypatch.delenv("MESH_BLIND_FALSIFY", raising=False)
     monkeypatch.delenv("MESH_MAX_RESUMES", raising=False)
-    assert __version__ == "0.9.8-rc4"
+    assert __version__ == "0.9.9-rc1"
 
     parent_p = MeshAgent(llm=object(), emit=lambda _: None, session_dir=tmp_path / "p").system_prompt()
     worker_p = MeshAgent(

@@ -107,7 +107,7 @@ async def test_v096_defaults_8kb_unclipped_handoff_and_two_resumes_per_id(tmp_pa
     monkeypatch.delenv("MESH_MAX_RESUMES_PER_WORKER", raising=False)
     monkeypatch.delenv("MESH_SUBAGENT_OUTPUT_CAP", raising=False)
 
-    assert __version__ == "0.9.8-rc4"
+    assert __version__ == "0.9.9-rc1"
     assert SUBAGENT_DEFAULT_MAX_TURNS == 35
     assert SUBAGENT_WORKER_DEFAULT_MAX_TURNS == 35
     assert SUBAGENT_DEFAULT_OUTPUT_CAP == 8192

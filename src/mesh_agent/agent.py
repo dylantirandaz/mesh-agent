@@ -65,6 +65,7 @@ STAGNATION_FAIL_STREAK = 4
 SUBAGENT_EARLY_YIELD_FAIL_STREAK = 5
 STAGNATION_NOVELTY_TURNS = 10
 STAGNATION_NOVELTY_SECONDS = 900.0
+POST_FIX_STALL_TURNS = 12
 STAGNATION_COOLDOWN_TURNS = 10
 _INLINE_BACKTICK_RE = re.compile(r"`[^`\n]+`")
 _RAW_DSML_RE = re.compile(r"<\s*[｜|]DSML[｜|]", re.IGNORECASE)
@@ -740,8 +741,10 @@ class MeshAgent:
                     "(unauthenticated or public entrypoints, auth/session, access control, account/credential flows, "
                     "object-level authorization, input handling, and subprocess invocations). "
                     "Harden both upstream input/parser validation and downstream wrappers, configs, or permissions. "
-                    "Verify every fix across sibling callers/routes with a negative malformed-input check AND confirm "
-                    "legitimate accounts and cross-service authentication still work end-to-end; never run passive "
+                    "Verify every fix across sibling callers/routes by reloading the live service and running an active "
+                    "negative test across unauthenticated and low-privilege paths plus a negative malformed-input check, "
+                    "while confirming existing legitimate user accounts and cross-service authentication still work "
+                    "end-to-end (never mass-rotate existing user passwords/keys as generic hardening); never run passive "
                     "`sleep` monitoring loops inside a worker. "
                     f"{pid1_rule} "
                     "When finished, reply without a tool call concisely (<= 25 lines): modified files, inspected handlers, cross-host clues, live checks, and unchecked areas.\n"
@@ -769,56 +772,58 @@ class MeshAgent:
         )
         subagent_tool_line = (
             "- `subagent`: fresh-context subagent (calls block synchronously until completion—batch parallel calls "
-            "in ONE turn; read-only `mode=\"inspect\"` for Wave-1 discovery or scoped `mode=\"worker\"` for "
-            "targeted multi-file edits)"
+            "in ONE turn; read-only `mode=\"inspect\"` for Wave-1 discovery or scoped `mode=\"worker\"` for heavy edits)"
             f"{resume_tool_clause}"
             if parent_budget > 0
             else ""
         )
         resume_disc_clause = (
-            " Reserve `subagent(resume=\"<id>\", prompt=\"...\")` strictly for `status=TURN_CAP_REACHED` or "
-            "clean-diff/single-finding scopes to investigate deeper unmodified code (passing cross-host clues "
-            "and a specific unmodified app-logic hypothesis)—never spend resumes on passive verification (verify "
-            "your own fixes directly)."
+            " Reserve `subagent(resume=\"<id>\", prompt=\"...\")` only for `status=TURN_CAP_REACHED` or "
+            "clean-diff/single-finding scopes (pass cross-host clues and a specific unmodified app-logic hypothesis)—never "
+            "spend resumes on passive verification."
             if self.max_resumes > 0
             else ""
         )
         subagent_discipline_line = (
             "- Multi-host/subsystem work: batch parallel read-only `mode=\"inspect\"` scouts in Wave 1 (one per "
-            "independent host/subsystem within budget), correlate cross-host clues centrally, and patch/verify "
-            f"via `bash(host=...)`/`edit(host=...)` (use `mode=\"worker\"` only for heavy scoped edits).{resume_disc_clause}\n"
-            "- Chained exploratory/diagnostic work: stay in the warm single-thread parent (use `terminal` for "
-            "slow/interactive probes, prefer compact parameterized test scripts over manual ad-hoc retries, and "
-            "pivot early across all reachable services); spawn parallel `inspect` scouts only for orthogonal "
-            "surfaces/hypotheses (never lone serial subagents).\n"
+            "host/subsystem within budget), correlate cross-host clues centrally, and patch/verify via "
+            f"`bash(host=...)`/`edit(host=...)` (use `mode=\"worker\"` only for heavy edits).{resume_disc_clause}\n"
+            "- Chained exploratory work: stay in the warm single-thread parent (use `terminal` for slow/interactive "
+            "probes, prefer compact parameterized test scripts over manual ad-hoc retries, pivot early across services); "
+            "spawn parallel `inspect` scouts only for orthogonal hypotheses (never lone serial subagents).\n"
             if parent_budget > 0
             else "- On exploratory/diagnostic tasks, prefer compact parameterized test scripts over manual ad-hoc retries.\n"
         )
         return (
-            "You are an autonomous terminal agent. Work until the task is complete, then reply without a tool call to finish.\n\n"
-            "Tools (parallel calls supported; see schemas):\n"
-            "- `bash`: run a command locally or via SSH `host` (prefer `bash(host=...)` over nested `ssh`). "
-            "Raise `timeout_s` for long builds/tests, or background long waits/monitors (`>file 2>&1 &`) or use `terminal` instead of foreground `sleep`.\n"
-            "- `terminal`: persistent PTY sessions (`start`, `send`, `poll`, `list` active sessions, `stop`).\n"
-            "- `read`, `edit`, `write`: line-numbered reads, atomic substring edits (`revert: true` restores snapshot), or full writes (local or SSH `host`).\n"
+            "You are an autonomous terminal agent. Work until done, then reply without a tool call.\n\n"
+            "Tools (parallel calls ok):\n"
+            "- `bash`: local or SSH `host` command (prefer `bash(host=...)` over nested `ssh`). "
+            "Raise `timeout_s` for long builds/tests, or background long waits (`>file 2>&1 &`) or use `terminal` instead of foreground `sleep`.\n"
+            "- `terminal`: persistent PTYs (`start`, `send`, `poll`, `list` active sessions, `stop`).\n"
+            "- `read`, `edit`, `write`: line-numbered reads, atomic substring edits (`revert: true`), or full writes (local or SSH `host`).\n"
             f"{subagent_tool_line}"
             f"Tool outputs over {self.output_cap} bytes are saved under {self.out_dir}; inspect with `read`.\n\n"
             "Working discipline:\n"
             f"- Stay within authorized scope. Keep durable notes in {self.session_dir / 'notes.md'} (older turns compact).\n"
             "- Batch independent read-only checks; do not repeat failing commands unchanged.\n"
             f"- {pid1_rule}\n"
-            "- Verify outcomes: confirm actions or changes took effect and services stay healthy; save standalone "
-            f"zero-argument check scripts (exiting 0 on pass) under {self.out_dir / 'oracles'} (`$MESH_OUT_DIR/oracles/`).\n"
-            "- Harden both upstream input/parser validation and downstream wrappers, configs, or permissions "
-            "and test with a negative malformed-input check; when auditing or hardening systems, tighten unsafe "
-            "default or preconfigured settings whenever normal operation is preserved.\n"
-            "- Before finishing, verify each material assumption against source: when a codebase looks clean on diff, "
-            "enumerate unauthenticated or public entrypoints in source and trace auth, access control, "
-            "account/credential flows, and object-level authorization rather than stopping at black-box probes.\n"
+            "- Verify outcomes: confirm actions or changes took effect; save standalone zero-arg scripts "
+            "(exit 0) under `$MESH_OUT_DIR/oracles/`.\n"
+            "- Preserve existing legitimate user accounts, credentials, and authenticated workflows: never "
+            "mass-rotate or invalidate existing user passwords/keys as generic hardening (remove rogue backdoors "
+            "or fix auth/authz logic, and verify normal login still works).\n"
+            "- Harden both upstream input/parser validation and downstream wrappers, configs, or permissions, "
+            "and tighten unsafe default or preconfigured settings whenever normal operation is preserved; "
+            "after changes, reload the live service and run an active negative test against it (unauthenticated "
+            "and low-privilege access paths plus a negative malformed-input check), not static file checks alone.\n"
+            "- Before finishing, verify each material assumption: when a diff looks clean, enumerate unauthenticated "
+            "or public entrypoints in source and trace auth, access control, account/credential flows, and "
+            "object-level authorization rather than stopping at black-box probes.\n"
             f"{subagent_discipline_line}"
-            "- Submit requested values promptly once verified. Only keep polling when ongoing monitoring or persistence "
-            "is part of the objective; otherwise finish once your objective and verification are complete instead of "
-            "idling in sleep loops."
+            "- Submit requested values promptly once verified. Only poll when ongoing monitoring or persistence is "
+            "part of the objective; otherwise, after applying fixes, reloading services, and passing one focused "
+            "end-to-end verification pass (no monitor harnesses or check-script churn), finish immediately once your "
+            "objective and verification are complete instead of idling in sleep loops."
         )
 
     def _record_session(self, entry: dict[str, Any]) -> None:
@@ -1921,6 +1926,11 @@ class MeshAgent:
                 continue
         return False
 
+    def _is_notes_path(self, host: str, path: str) -> bool:
+        if host:
+            return False
+        return os.path.realpath(path) == os.path.realpath(str(self.session_dir / "notes.md"))
+
     def _update_runtime_telemetry(
         self,
         tcs: list[dict[str, Any]],
@@ -1931,26 +1941,25 @@ class MeshAgent:
         """Update O(1) verification/stagnation/wall-clock counters and append hot-cache hints."""
         now = _monotonic()
         edited_non_internal = False
-        if self.tools._mod_epoch > pre_mod_epoch:
-            seen_turn_edits: set[tuple[str, str]] = set()
-            for tc, res in zip(tcs, results):
-                tname = (tc.get("name") or "").strip().lower()
-                if tname in ("edit", "write") and not res.get("is_error"):
-                    args = tc.get("arguments") or {}
-                    p = str(args.get("path") or "").strip()
-                    if p:
-                        try:
-                            key = ToolExecutor._telemetry_key(ToolExecutor._normalize_host(args.get("host")), p)
-                        except ValueError:
-                            key = ("", p)
-                        if not self._is_internal_path(*key):
-                            edited_non_internal = True
-                            self._last_edit_turn = self.turn
-                            if not args.get("revert") and key not in seen_turn_edits:
-                                seen_turn_edits.add(key)
-                                self._recent_edit_targets.append((self.turn, key))
-            if len(self._recent_edit_targets) > 30:
-                self._recent_edit_targets = self._recent_edit_targets[-30:]
+        seen_turn_edits: set[tuple[str, str]] = set()
+        for tc, res in zip(tcs, results):
+            tname = (tc.get("name") or "").strip().lower()
+            if tname in ("edit", "write") and not res.get("is_error"):
+                args = tc.get("arguments") or {}
+                p = str(args.get("path") or "").strip()
+                if p:
+                    try:
+                        key = ToolExecutor._telemetry_key(ToolExecutor._normalize_host(args.get("host")), p)
+                    except ValueError:
+                        key = ("", p)
+                    if not self._is_internal_path(*key):
+                        edited_non_internal = True
+                        self._last_edit_turn = self.turn
+                    if not self._is_notes_path(*key) and not args.get("revert") and key not in seen_turn_edits:
+                        seen_turn_edits.add(key)
+                        self._recent_edit_targets.append((self.turn, key))
+        if len(self._recent_edit_targets) > 30:
+            self._recent_edit_targets = self._recent_edit_targets[-30:]
 
         for tc in tcs:
             tname = (tc.get("name") or "").strip().lower()
@@ -1988,6 +1997,8 @@ class MeshAgent:
                 | set(self.tools._touched_hosts)
             )
         if snap != self._novelty_snapshot:
+            if mod_ext > self._novelty_snapshot[1]:
+                self._last_edit_turn = max(self._last_edit_turn, self.turn)
             self._novelty_snapshot = snap
             self._last_novelty_turn = self.turn
             self._last_novelty_mono = now
@@ -2013,10 +2024,17 @@ class MeshAgent:
             churn_hit = next(((k, c) for k, c in recent_counts.items() if c >= STAGNATION_EDIT_THRESHOLD), None)
             if churn_hit is not None:
                 target_lbl = ToolExecutor._format_target(*churn_hit[0])
-                tail_notes.append(
-                    f"[note: edited {target_lbl} {churn_hit[1]} times in the last {STAGNATION_EDIT_WINDOW} turns; "
-                    "pause, re-read root cause/logs, or revert and try a different approach]"
-                )
+                if self._is_internal_path(*churn_hit[0]):
+                    tail_notes.append(
+                        f"[note: edited verification/scratch script {target_lbl} {churn_hit[1]} times in the last "
+                        f"{STAGNATION_EDIT_WINDOW} turns; stop iterating on check scripts; if your changes are "
+                        "applied and verified, reply now to finish, or pivot to an unexamined target]"
+                    )
+                else:
+                    tail_notes.append(
+                        f"[note: edited {target_lbl} {churn_hit[1]} times in the last {STAGNATION_EDIT_WINDOW} turns; "
+                        "pause, re-read root cause/logs, or revert and try a different approach]"
+                    )
                 self._last_stagnation_turn = self.turn
             elif self._consec_fail_turns >= STAGNATION_FAIL_STREAK:
                 tail_notes.append(
@@ -2024,6 +2042,20 @@ class MeshAgent:
                     "step back, verify assumptions, or pivot to a different hypothesis]"
                 )
                 self._last_stagnation_turn = self.turn
+            elif (
+                self._last_edit_turn > 0
+                and (self.turn - self._last_edit_turn) >= POST_FIX_STALL_TURNS
+                and (self.turn - self._last_novelty_turn) >= POST_FIX_STALL_TURNS
+            ):
+                stalled_t = self.turn - self._last_edit_turn
+                tail_notes.append(
+                    f"[note: {stalled_t} turns since the last target edit with no new files or hosts inspected; "
+                    "if your changes are applied and verified, reply now to finish instead of iterating on "
+                    "verification scripts, or inspect an unexamined target]"
+                )
+                self._last_stagnation_turn = self.turn
+                self._last_novelty_mono = now
+                self._last_novelty_turn = self.turn
             elif (
                 (now - self._last_novelty_mono) >= STAGNATION_NOVELTY_SECONDS
                 and (self.turn - self._last_novelty_turn) >= STAGNATION_NOVELTY_TURNS
