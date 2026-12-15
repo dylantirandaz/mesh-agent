@@ -50,7 +50,7 @@ def _reply(
 
 
 def test_v098_version_and_defaults(tmp_path):
-    assert __version__ == "0.9.9-rc2"
+    assert __version__ == "0.9.9-rc3"
     assert default_compact_threshold("tinker", "any/model") == 50_000
     assert default_compact_threshold("TINKER", "") == 50_000
     for provider in ("openrouter", "openai", "anthropic", "google", ""):

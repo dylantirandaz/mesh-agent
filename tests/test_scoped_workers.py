@@ -52,7 +52,7 @@ def _reply(text=None, tool_calls=None, *, cost=0.001, **extra):
 
 
 def test_version_and_prompt_hygiene(tmp_path):
-    assert __version__ == "0.9.9-rc2"
+    assert __version__ == "0.9.9-rc3"
     sub_def = next(t for t in MESH_TOOL_DEFS if t["name"] == "subagent")
     props = sub_def["parameters"]["properties"]
     assert set(props.keys()) == {"prompt", "resume", "max_turns", "mode", "scope"}

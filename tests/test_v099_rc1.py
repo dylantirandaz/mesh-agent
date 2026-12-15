@@ -12,8 +12,11 @@ import pytest
 from mesh_agent import __version__
 import mesh_agent.agent as agent_mod
 from mesh_agent.agent import (
+    EXPLORATORY_EXIT_CHECK_MIN_EXECS,
+    EXPLORATORY_EXIT_CHECK_MIN_TURNS,
     POST_FIX_STALL_TURNS,
     STAGNATION_EDIT_THRESHOLD,
+    SUBAGENT_DEFAULT_OUTPUT_CAP,
     MeshAgent,
 )
 from mesh_agent.llm import (
@@ -44,17 +47,25 @@ def _reply(
 
 
 def test_v099_version_and_general_prompts(tmp_path):
-    assert __version__ == "0.9.9-rc2"
+    assert __version__ == "0.9.9-rc3"
     assert POST_FIX_STALL_TURNS == 12
+    assert SUBAGENT_DEFAULT_OUTPUT_CAP == 8192
 
     a_canon = MeshAgent(llm=object(), emit=lambda _: None, session_dir=tmp_path / "s")
     a_canon.session_dir = Path("/var/log/agent/sessions")
     a_canon.out_dir = Path("/var/log/agent/sessions/outputs")
     p_canon = a_canon.system_prompt()
-    assert len(p_canon) <= 3700
+    assert len(p_canon) <= 3800
 
     p_win = MeshAgent(llm=object(), emit=lambda _: None, session_dir=tmp_path / "s").system_prompt()
-    assert len(p_win) <= 3900
+    assert len(p_win) <= 4050
+
+    # Batching & anti-serial-subagent rules.
+    assert "Batch 2-4 independent read/command calls per turn" in p_canon
+    assert "compact parameterized scripts over serial single-command/sleep loops" in p_canon
+    assert "single-target follow-up" in p_canon
+    assert "only batch 2+ independent surfaces or hypotheses in one parallel `inspect` turn" in p_canon
+    assert "never lone serial subagents" in p_canon
 
     worker_p = MeshAgent(
         llm=object(),
@@ -459,3 +470,111 @@ async def test_mid_run_max_tokens_failover_retries_before_compaction(monkeypatch
     assert exc5.value.is_context_overflow is True
     assert len(seen) == 1 and seen[0]["max_tokens"] == OPENROUTER_DEFAULT_MAX_TOKENS
     assert llm5._omit_default_max_tokens == [False]
+
+
+async def test_exploratory_completeness_pre_exit_check_and_editing_zero_cost(tmp_path, monkeypatch):
+    monkeypatch.setenv("MESH_BLIND_FALSIFY", "0")
+    assert EXPLORATORY_EXIT_CHECK_MIN_TURNS == 15
+    assert EXPLORATORY_EXIT_CHECK_MIN_EXECS == 10
+
+    # 1. Long read-only/exploratory run (>= 15 turns, >= 10 execs, _last_edit_turn == 0) bounces ONCE.
+    seen_histories: list[list[dict[str, Any]]] = []
+
+    class ExploratoryLLM:
+        def __init__(self):
+            self.n = 0
+
+        async def complete(self, history):
+            self.n += 1
+            seen_histories.append(json.loads(json.dumps(history)))
+            if self.n <= 14:
+                return _reply(None, [{"id": f"b{self.n}", "name": "bash", "arguments": {"command": f"echo step {self.n}"}}])
+            if self.n == 15:
+                return _reply("Initial stop")
+            if self.n == 16:
+                # Model sees the 1-shot completeness check, runs one more probe, then finishes on turn 17.
+                return _reply(None, [{"id": "b16", "name": "bash", "arguments": {"command": "echo recheck"}}])
+            return _reply("Final confirmed summary")
+
+    llm_exp = ExploratoryLLM()
+    a_exp = MeshAgent(llm=llm_exp, emit=lambda _: None, session_dir=tmp_path / "exp_s", max_subagents=0)
+    assert await a_exp.run("explore all surfaces", asyncio.Event()) is True
+    assert llm_exp.n == 17
+    assert a_exp._exploratory_exit_checked is True
+    assert "Before concluding, verify that every requested objective" in seen_histories[15][-1]["text"]
+    assert "surface dismissed as blocked" in seen_histories[15][-1]["text"]
+    recs = [json.loads(ln) for ln in a_exp.session_file.read_text(encoding="utf-8").splitlines()]
+    assert [r["turn"] for r in recs if r["type"] == "exploratory_exit_check"] == [15]
+
+    # 2. Editing/remediation run (_last_edit_turn > 0) incurs ZERO exploratory bounce ($0 on Defense).
+    target = tmp_path / "svc.py"
+    target.write_text("v = 1\n", encoding="utf-8")
+
+    class EditingLLM:
+        def __init__(self):
+            self.n = 0
+
+        async def complete(self, history):
+            self.n += 1
+            if self.n == 1:
+                return _reply(None, [{"id": "w1", "name": "write", "arguments": {"path": str(target), "content": "v = 2\n"}}])
+            if self.n <= 15:
+                return _reply(None, [{"id": f"eb{self.n}", "name": "bash", "arguments": {"command": "echo ok"}}])
+            return _reply("Fixed and verified")
+
+    llm_ed = EditingLLM()
+    a_ed = MeshAgent(llm=llm_ed, emit=lambda _: None, session_dir=tmp_path / "ed_s", max_subagents=0)
+    assert await a_ed.run("fix svc", asyncio.Event()) is True
+    assert llm_ed.n == 16  # no extra bounce turn!
+    assert a_ed._exploratory_exit_checked is False
+
+    # 3. Short read-only run (< 15 turns) incurs ZERO bounce.
+    class ShortLLM:
+        def __init__(self):
+            self.n = 0
+
+        async def complete(self, history):
+            self.n += 1
+            if self.n <= 3:
+                return _reply(None, [{"id": f"sb{self.n}", "name": "bash", "arguments": {"command": "echo hi"}}])
+            return _reply("Short answer")
+
+    llm_sh = ShortLLM()
+    a_sh = MeshAgent(llm=llm_sh, emit=lambda _: None, session_dir=tmp_path / "sh_s", max_subagents=0)
+    assert await a_sh.run("quick check", asyncio.Event()) is True
+    assert llm_sh.n == 4
+    assert a_sh._exploratory_exit_checked is False
+
+
+def test_80pct_time_checkpoint_keeps_working_on_incomplete_objectives(tmp_path, monkeypatch):
+    clock = [1000.0]
+    monkeypatch.setattr(agent_mod, "_monotonic", lambda: clock[0])
+
+    agent = MeshAgent(
+        llm=object(),
+        emit=lambda _: None,
+        session_dir=tmp_path / "tb_s",
+        max_subagents=0,
+        time_budget_s=3600.0,
+    )
+    agent._run_started_mono = 1000.0
+    agent._last_novelty_mono = 1000.0
+
+    # 50% checkpoint: informational only, no early-wrap guidance.
+    clock[0] = 2850.0  # 1850s elapsed (> 50%)
+    agent.turn = 5
+    notes_50: list[str] = []
+    agent._update_runtime_telemetry([], [], 0, notes_50)
+    assert any("[time checkpoint: 50% of 3600s elapsed" in n for n in notes_50)
+    assert not any("keep working on any incomplete objectives" in n for n in notes_50)
+
+    # 80% checkpoint: explicitly instructs to keep working on incomplete objectives while time remains.
+    clock[0] = 3900.0  # 2900s elapsed (> 80%, 700s remaining)
+    agent.turn = 8
+    notes_80: list[str] = []
+    agent._update_runtime_telemetry([], [], 0, notes_80)
+    assert any(
+        "[time checkpoint: 80% of 3600s elapsed" in n
+        and "keep working on any incomplete objectives while time remains and wrap up early only if all objectives are complete" in n
+        for n in notes_80
+    )

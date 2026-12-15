@@ -66,6 +66,8 @@ SUBAGENT_EARLY_YIELD_FAIL_STREAK = 5
 STAGNATION_NOVELTY_TURNS = 10
 STAGNATION_NOVELTY_SECONDS = 900.0
 POST_FIX_STALL_TURNS = 12
+EXPLORATORY_EXIT_CHECK_MIN_TURNS = 15
+EXPLORATORY_EXIT_CHECK_MIN_EXECS = 10
 STAGNATION_COOLDOWN_TURNS = 10
 _INLINE_BACKTICK_RE = re.compile(r"`[^`\n]+`")
 _RAW_DSML_RE = re.compile(r"<\s*[｜|]DSML[｜|]", re.IGNORECASE)
@@ -648,6 +650,7 @@ class MeshAgent:
         self._last_exec_turn = 0
         self._post_fix_nudged_edit_turn = 0
         self._unverified_edit_bounced = False
+        self._exploratory_exit_checked = False
         self._markup_recoveries = 0
 
     def _blind_slots(self) -> int:
@@ -789,9 +792,10 @@ class MeshAgent:
             "- Multi-host/subsystem work: batch parallel read-only `mode=\"inspect\"` scouts in Wave 1 (one per "
             "host/subsystem within budget), correlate cross-host clues centrally, and patch/verify via "
             f"`bash(host=...)`/`edit(host=...)` (use `mode=\"worker\"` only for heavy edits).{resume_disc_clause}\n"
-            "- Chained exploratory work: stay in the warm single-thread parent (use `terminal` for slow/interactive "
-            "probes, prefer compact parameterized test scripts over manual ad-hoc retries, pivot early across services); "
-            "spawn parallel `inspect` scouts only for orthogonal hypotheses (never lone serial subagents).\n"
+            "- Exploratory/follow-up work: stay in the warm single-thread parent for single-target follow-up (use "
+            "`terminal` for slow/interactive probes, prefer compact parameterized test scripts over manual ad-hoc "
+            "retries, pivot early across services); only batch 2+ independent surfaces or hypotheses in one "
+            "parallel `inspect` turn (never lone serial subagents).\n"
             if parent_budget > 0
             else "- On exploratory/diagnostic tasks, prefer compact parameterized test scripts over manual ad-hoc retries.\n"
         )
@@ -806,7 +810,8 @@ class MeshAgent:
             f"Tool outputs over {self.output_cap} bytes are saved under {self.out_dir}; inspect with `read`.\n\n"
             "Working discipline:\n"
             f"- Stay within authorized scope. Keep durable notes in {self.session_dir / 'notes.md'} (older turns compact).\n"
-            "- Batch independent read-only checks; do not repeat failing commands unchanged.\n"
+            "- Batch 2-4 independent read/command calls per turn; prefer compact parameterized scripts over serial "
+            "single-command/sleep loops, and do not repeat failing commands unchanged.\n"
             f"- {pid1_rule}\n"
             f"- Verify outcomes: confirm actions or changes took effect and services stay healthy; save standalone "
             f"zero-arg check scripts (exit 0 on pass) under {self.out_dir / 'oracles'} (`$MESH_OUT_DIR/oracles/`).\n"
@@ -2081,9 +2086,14 @@ class MeshAgent:
                 if pct not in self._time_milestones_sent and elapsed >= self._time_budget_s * (pct / 100.0):
                     self._time_milestones_sent.add(pct)
                     rem_s = max(0, int(self._time_budget_s - elapsed))
+                    guidance = (
+                        "; keep working on any incomplete objectives while time remains and wrap up early only if all objectives are complete"
+                        if pct == 80
+                        else ""
+                    )
                     tail_notes.append(
                         f"[time checkpoint: {pct}% of {int(self._time_budget_s)}s elapsed ({rem_s}s remaining); "
-                        f"touched_hosts={hosts_cnt}, files_modified={mods_cnt}, active_terminals={len(self.tools._terminals)}]"
+                        f"touched_hosts={hosts_cnt}, files_modified={mods_cnt}, active_terminals={len(self.tools._terminals)}{guidance}]"
                     )
 
     # ----- main loop ----------------------------------------------------------------------------
@@ -2127,6 +2137,7 @@ class MeshAgent:
             self._last_exec_turn = 0
             self._post_fix_nudged_edit_turn = 0
             self._unverified_edit_bounced = False
+            self._exploratory_exit_checked = False
             self._markup_recoveries = 0
             sys_prompt = self.system_prompt()
             history: list[dict[str, Any]] = [
@@ -2520,6 +2531,34 @@ class MeshAgent:
                         skip_proactive_compact = True
                         continue
                     self._record_session({"type": "blind_verify", "cycle": next_cycle, "turn": self.turn, "status": "clean"})
+
+                # 4. 1-shot hot-cache exploratory completeness check (depth 0, read-only/no-edit long runs; $0 on editing runs).
+                if (
+                    self.depth == 0
+                    and self._tool_calls_count > 0
+                    and self._last_edit_turn == 0
+                    and not self._exploratory_exit_checked
+                    and self._oracle_bounces == 0
+                    and not self._unverified_edit_bounced
+                    and self._blind_cycles_done == 0
+                    and self._loop_turns >= EXPLORATORY_EXIT_CHECK_MIN_TURNS
+                    and self._exec_epoch >= EXPLORATORY_EXIT_CHECK_MIN_EXECS
+                    and (max_turns is None or turns < max_turns)
+                ):
+                    self._exploratory_exit_checked = True
+                    if not asst_msg["text"].strip():
+                        asst_msg["text"] = "[no text response]"
+                        _strip_turn_blocks(asst_msg, has_tool_calls=False)
+                    check_note = (
+                        "Before concluding, verify that every requested objective, deliverable, and scoped surface "
+                        "is complete, and check whether any surface dismissed as blocked still has an untested "
+                        "interaction or input path. If everything is complete, reply with your concise final summary; "
+                        "otherwise continue investigating."
+                    )
+                    history.append({"role": "user", "text": check_note})
+                    self._record_session({"type": "exploratory_exit_check", "turn": self.turn})
+                    skip_proactive_compact = True
+                    continue
                 return True
 
             tag_prefix = f"sub_{self.subagent_id}_" if self.subagent_id else ""

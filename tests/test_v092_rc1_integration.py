@@ -42,7 +42,7 @@ async def test_v092_rc1_workers_roll_up_diffs_and_reads_into_6plus2_blind_falsif
     monkeypatch.delenv("MESH_BLIND_VERIFY", raising=False)
     monkeypatch.delenv("MESH_SUBAGENT_OUTPUT_CAP", raising=False)
 
-    assert __version__ == "0.9.9-rc2"
+    assert __version__ == "0.9.9-rc3"
 
     svc_a = tmp_path / "svc_a"
     svc_b = tmp_path / "svc_b"
