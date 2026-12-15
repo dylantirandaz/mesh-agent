@@ -291,7 +291,10 @@ class LocalChangeSet:
 
 
 def local_change_sets(
-    calls: list[dict[str, Any]], allowed: frozenset[str] | None = None,
+    calls: list[dict[str, Any]],
+    allowed: frozenset[str] | None = None,
+    *,
+    normalize_path: Callable[[str], str] | None = None,
 ) -> dict[int, LocalChangeSet]:
     """Resolve aliases before dispatch. A sibling read must not refresh a stale save."""
     if len(calls) < 2:
@@ -311,6 +314,8 @@ def local_change_sets(
         name = args.get("path")
         if not isinstance(name, str) or not name.strip():
             continue
+        if normalize_path is not None:
+            name = normalize_path(name)
         try:
             if name not in targets:
                 targets[name] = Path(name).resolve()

@@ -46,7 +46,7 @@ _OVERFLOW_MARKERS = (
     "exceeds the maximum",
     "token count",
 )
-_INPUT_CONTEXT_MARKERS = ("context", "input length", "prompt", "messages", "too long")
+_INPUT_CONTEXT_MARKERS = ("context", "input length", "input token", "prompt", "messages", "too long")
 _GOOGLE_THINKING_LEVELS = {
     "minimal": "MINIMAL",
     "low": "LOW",
@@ -255,7 +255,7 @@ def _should_retry_without_default_max_tokens(err_text: str, msg_chars: int) -> b
         return True
     if is_context_overflow_text(err_text):
         return msg_chars < 160_000
-    return False
+    return mentions_max_tok
 
 
 def _merge_user_turns(msgs: list[dict[str, Any]], key: str) -> list[dict[str, Any]]:

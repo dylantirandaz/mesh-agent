@@ -1421,6 +1421,26 @@ class ToolExecutor:
         norm_host = _normalize_scope_host(host) if host else ""
         return (norm_host, os.path.realpath(path_str) if not norm_host else posixpath.normpath(path_str))
 
+    def _expand_local_path(self, path_str: str) -> str:
+        """Expand leading $MESH_OUT_DIR/${MESH_OUT_DIR} (and $TMPDIR/${TMPDIR} when isolated) on local paths."""
+        prefixes: tuple[str, ...] = (
+            "$MESH_OUT_DIR/",
+            "${MESH_OUT_DIR}/",
+            "$MESH_OUT_DIR\\",
+            "${MESH_OUT_DIR}\\",
+        )
+        exact: tuple[str, ...] = ("$MESH_OUT_DIR", "${MESH_OUT_DIR}")
+        if self._isolate_tmpdir:
+            prefixes += ("$TMPDIR/", "${TMPDIR}/", "$TMPDIR\\", "${TMPDIR}\\")
+            exact += ("$TMPDIR", "${TMPDIR}")
+        for prefix in prefixes:
+            if path_str.startswith(prefix):
+                rel = path_str[len(prefix) :].lstrip("/\\")
+                return str(self.out_dir / rel) if rel else str(self.out_dir)
+        if path_str in exact:
+            return str(self.out_dir)
+        return path_str
+
     def _is_local_scratch(self, path_str: str) -> bool:
         roots = [os.path.realpath(str(self.out_dir))]
         tmp_candidates = [os.path.realpath(tempfile.gettempdir())]
@@ -2643,10 +2663,11 @@ class ToolExecutor:
             kind, args = group.mutations[0]
             return await self.execute(kind, args, tag, planned=group.source)
 
-        path = group.mutations[0][1]["path"]
+        raw_path = group.mutations[0][1]["path"]
+        path = self._expand_local_path(raw_path)
         calls: list[Hunks] = []
         for kind, args in group.mutations:
-            if kind != "edit" or args.get("revert", False) is not False or args["path"] != path or "_parse_error" in args:
+            if kind != "edit" or args.get("revert", False) is not False or args["path"] != raw_path or "_parse_error" in args:
                 return f"edit error ({path}): conflicting writes, aliases or invalid arguments. No changes applied.", True
             hunks, error = self._parse_edit_hunks(args)
             if error or not hunks:
@@ -2688,6 +2709,8 @@ class ToolExecutor:
                 if not isinstance(path_str, str) or not path_str.strip():
                     return "error: expected a non-empty path string", True
                 host = self._normalize_host(args.get("host"))
+                if host is None:
+                    path_str = self._expand_local_path(path_str)
                 if name == "read":
                     offset = self._parse_int(args.get("offset"), 1, "offset")
                     limit = self._parse_int(args.get("limit"), 200, "limit")

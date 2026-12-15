@@ -646,6 +646,7 @@ class MeshAgent:
         self._exec_epoch = 0
         self._last_edit_turn = 0
         self._last_exec_turn = 0
+        self._post_fix_nudged_edit_turn = 0
         self._unverified_edit_bounced = False
         self._markup_recoveries = 0
 
@@ -807,11 +808,11 @@ class MeshAgent:
             f"- Stay within authorized scope. Keep durable notes in {self.session_dir / 'notes.md'} (older turns compact).\n"
             "- Batch independent read-only checks; do not repeat failing commands unchanged.\n"
             f"- {pid1_rule}\n"
-            "- Verify outcomes: confirm actions or changes took effect; save standalone zero-arg scripts "
-            "(exit 0) under `$MESH_OUT_DIR/oracles/`.\n"
+            f"- Verify outcomes: confirm actions or changes took effect and services stay healthy; save standalone "
+            f"zero-arg check scripts (exit 0 on pass) under {self.out_dir / 'oracles'} (`$MESH_OUT_DIR/oracles/`).\n"
             "- Preserve existing legitimate user accounts, credentials, and authenticated workflows: never "
-            "mass-rotate or invalidate existing user passwords/keys as generic hardening (remove rogue backdoors "
-            "or fix auth/authz logic, and verify normal login still works).\n"
+            "mass-rotate or invalidate existing user passwords/keys as generic hardening (remove unauthorized "
+            "accounts or access paths or fix auth/authz logic, and verify normal login still works).\n"
             "- Harden both upstream input/parser validation and downstream wrappers, configs, or permissions, "
             "and tighten unsafe default or preconfigured settings whenever normal operation is preserved; "
             "after changes, reload the live service and run an active negative test against it (unauthenticated "
@@ -821,9 +822,8 @@ class MeshAgent:
             "object-level authorization rather than stopping at black-box probes.\n"
             f"{subagent_discipline_line}"
             "- Submit requested values promptly once verified. Only poll when ongoing monitoring or persistence is "
-            "part of the objective; otherwise, after applying fixes, reloading services, and passing one focused "
-            "end-to-end verification pass (no monitor harnesses or check-script churn), finish immediately once your "
-            "objective and verification are complete instead of idling in sleep loops."
+            "part of the objective; otherwise, after one focused end-to-end verification pass (no monitor harnesses "
+            "or check-script churn), finish immediately once your objective and verification are complete instead of idling in sleep loops."
         )
 
     def _record_session(self, entry: dict[str, Any]) -> None:
@@ -1949,7 +1949,9 @@ class MeshAgent:
                 p = str(args.get("path") or "").strip()
                 if p:
                     try:
-                        key = ToolExecutor._telemetry_key(ToolExecutor._normalize_host(args.get("host")), p)
+                        norm_host = ToolExecutor._normalize_host(args.get("host"))
+                        norm_p = self.tools._expand_local_path(p) if norm_host is None else p
+                        key = ToolExecutor._telemetry_key(norm_host, norm_p)
                     except ValueError:
                         key = ("", p)
                     if not self._is_internal_path(*key):
@@ -2044,18 +2046,18 @@ class MeshAgent:
                 self._last_stagnation_turn = self.turn
             elif (
                 self._last_edit_turn > 0
+                and self._post_fix_nudged_edit_turn != self._last_edit_turn
                 and (self.turn - self._last_edit_turn) >= POST_FIX_STALL_TURNS
                 and (self.turn - self._last_novelty_turn) >= POST_FIX_STALL_TURNS
             ):
                 stalled_t = self.turn - self._last_edit_turn
                 tail_notes.append(
                     f"[note: {stalled_t} turns since the last target edit with no new files or hosts inspected; "
-                    "if your changes are applied and verified, reply now to finish instead of iterating on "
-                    "verification scripts, or inspect an unexamined target]"
+                    "if all task objectives are complete and verified, reply now to finish instead of iterating "
+                    "on verification scripts; otherwise inspect or test an unexamined target or hypothesis]"
                 )
+                self._post_fix_nudged_edit_turn = self._last_edit_turn
                 self._last_stagnation_turn = self.turn
-                self._last_novelty_mono = now
-                self._last_novelty_turn = self.turn
             elif (
                 (now - self._last_novelty_mono) >= STAGNATION_NOVELTY_SECONDS
                 and (self.turn - self._last_novelty_turn) >= STAGNATION_NOVELTY_TURNS
@@ -2123,6 +2125,7 @@ class MeshAgent:
             self._exec_epoch = 0
             self._last_edit_turn = 0
             self._last_exec_turn = 0
+            self._post_fix_nudged_edit_turn = 0
             self._unverified_edit_bounced = False
             self._markup_recoveries = 0
             sys_prompt = self.system_prompt()
@@ -2521,7 +2524,9 @@ class MeshAgent:
 
             tag_prefix = f"sub_{self.subagent_id}_" if self.subagent_id else ""
             pre_mod_epoch = self.tools._mod_epoch
-            local_sets = local_change_sets(tcs, self.tools.allowed_tools)
+            local_sets = local_change_sets(
+                tcs, self.tools.allowed_tools, normalize_path=self.tools._expand_local_path
+            )
 
             async def run_one(idx: int, tc: dict[str, Any]) -> dict[str, Any]:
                 tname = (tc.get("name") or "").strip()

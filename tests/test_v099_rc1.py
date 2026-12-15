@@ -22,6 +22,7 @@ from mesh_agent.llm import (
     ProxyLLM,
     is_context_overflow_text,
 )
+from mesh_agent.local_files import local_change_sets
 from mesh_agent.tools import MESH_TOOL_DEFS
 
 
@@ -43,7 +44,7 @@ def _reply(
 
 
 def test_v099_version_and_general_prompts(tmp_path):
-    assert __version__ == "0.9.9-rc1"
+    assert __version__ == "0.9.9-rc2"
     assert POST_FIX_STALL_TURNS == 12
 
     a_canon = MeshAgent(llm=object(), emit=lambda _: None, session_dir=tmp_path / "s")
@@ -53,7 +54,7 @@ def test_v099_version_and_general_prompts(tmp_path):
     assert len(p_canon) <= 3700
 
     p_win = MeshAgent(llm=object(), emit=lambda _: None, session_dir=tmp_path / "s").system_prompt()
-    assert len(p_win) <= 3800
+    assert len(p_win) <= 3900
 
     worker_p = MeshAgent(
         llm=object(),
@@ -65,16 +66,20 @@ def test_v099_version_and_general_prompts(tmp_path):
         subagent_scope="web01",
     ).system_prompt()
 
-    # (a) Preserve existing legitimate user accounts & auth continuity.
+    # (a) Preserve existing legitimate user accounts & auth continuity (P2-2 neutral phrasing).
     assert "Preserve existing legitimate user accounts" in p_canon
     assert "never mass-rotate or invalidate existing user passwords/keys" in p_canon
+    assert "remove unauthorized accounts or access paths" in p_canon
+    assert "rogue backdoors" not in p_canon
     assert "verify normal login still works" in p_canon
     assert "never mass-rotate existing user passwords/keys" in worker_p
 
-    # (b) Stop post-fix verification churn.
-    assert "after applying fixes, reloading services, and passing one focused end-to-end verification pass" in p_canon
-    assert "no monitor harnesses or check-script churn" in p_canon
-    assert "finish immediately once your objective and verification are complete" in p_canon
+    # (b) Stop post-fix verification churn & P1-2 restored oracle path + services stay healthy.
+    assert str(a_canon.out_dir / "oracles") in p_canon
+    assert "services stay healthy" in p_canon
+    assert "check scripts (exit 0 on pass)" in p_canon
+    assert "after one focused end-to-end verification pass (no monitor harnesses or check-script churn)" in p_canon
+    assert "finish immediately once your objective and verification are complete instead of idling in sleep loops" in p_canon
 
     # (c) Post-restart active negative testing across privilege levels.
     assert "reload the live service and run an active negative test" in p_canon
@@ -191,20 +196,55 @@ async def test_post_fix_verification_stall_nudge_and_zero_false_positives(tmp_pa
     )
     assert len(fix_notes) == 1
     assert "12 turns since the last target edit with no new files or hosts inspected" in fix_notes[0]
-    assert "reply now to finish instead of iterating on verification scripts" in fix_notes[0]
+    assert "if all task objectives are complete and verified, reply now to finish" in fix_notes[0]
+    assert "otherwise inspect or test an unexamined target or hypothesis" in fix_notes[0]
 
-    # Turns 14..24: cooldown + novelty reset prevents spam.
-    no_spam: list[str] = []
-    for t in range(14, 25):
-        clock[0] += 10.0
+    # P1-1 regression: post-fix stall fires AT MOST ONCE per target-edit epoch and MUST NOT starve the
+    # 900s exploratory pivot nudge! At turn 25 (< 900s) -> silent; once clock crosses >= 900s -> exploratory nudge fires!
+    no_repeat: list[str] = []
+    for t in range(14, 27):
+        clock[0] += 10.0  # total 250s << 900s
         fix_agent.turn = t
         fix_agent._update_runtime_telemetry(
             [{"id": f"v{t}", "name": "bash", "arguments": {"command": "echo verify"}}],
             [{"id": f"v{t}", "name": "bash", "content": "ok", "is_error": False}],
             fix_agent.tools._mod_epoch,
-            no_spam,
+            no_repeat,
         )
-    assert no_spam == []
+    assert no_repeat == []
+
+    # Advance past 900s since last novelty -> 900s exploratory pivot nudge fires cleanly (NOT starved!).
+    clock[0] += 700.0
+    fix_agent.turn = 27
+    pivot_notes: list[str] = []
+    fix_agent._update_runtime_telemetry(
+        [{"id": "v27", "name": "bash", "arguments": {"command": "echo probe"}}],
+        [{"id": "v27", "name": "bash", "content": "ok", "is_error": False}],
+        fix_agent.tools._mod_epoch,
+        pivot_notes,
+    )
+    assert any("no new files or hosts touched in" in n and "parameterized test script" in n for n in pivot_notes)
+
+    # Re-arms cleanly only after a NEW target edit!
+    fix_agent.turn = 28
+    pre_re = fix_agent.tools._mod_epoch
+    await fix_agent.tools.execute("write", {"path": str(target), "content": "x = 99\n"}, "w28")
+    fix_agent._update_runtime_telemetry(
+        [{"id": "w28", "name": "write", "arguments": {"path": str(target), "content": "x = 99\n"}}],
+        [{"id": "w28", "name": "write", "content": "ok", "is_error": False}],
+        pre_re,
+        [],
+    )
+    assert fix_agent._last_edit_turn == 28
+    rearm_notes: list[str] = []
+    fix_agent.turn = 40
+    fix_agent._update_runtime_telemetry(
+        [{"id": "v40", "name": "bash", "arguments": {"command": "echo verify"}}],
+        [{"id": "v40", "name": "bash", "content": "ok", "is_error": False}],
+        fix_agent.tools._mod_epoch,
+        rearm_notes,
+    )
+    assert any("12 turns since the last target edit" in n for n in rearm_notes)
 
     # 3. Reading a NEW target file resets novelty, so legitimate multi-file auditing after an edit does NOT fire.
     other = tmp_path / "other.py"
@@ -235,6 +275,72 @@ async def test_post_fix_verification_stall_nudge_and_zero_false_positives(tmp_pa
     assert audit_notes == []
 
 
+async def test_local_path_expands_mesh_out_dir_and_isolated_tmpdir(tmp_path, monkeypatch):
+    """P1-2 regression: write/edit/read on $MESH_OUT_DIR/... lands in out_dir, never creates literal $MESH_OUT_DIR."""
+    work_cwd = tmp_path / "workspace"
+    work_cwd.mkdir()
+    monkeypatch.chdir(work_cwd)
+
+    agent = MeshAgent(llm=object(), emit=lambda _: None, session_dir=tmp_path / "sess", max_subagents=0)
+    _, err = await agent.tools.execute(
+        "write", {"path": "$MESH_OUT_DIR/oracles/check.py", "content": "print('ok')\n"}, "w1"
+    )
+    assert err is False
+    expected_oracle = agent.out_dir / "oracles" / "check.py"
+    assert expected_oracle.is_file()
+    assert not (work_cwd / "$MESH_OUT_DIR").exists()
+    assert str(expected_oracle) in agent._discover_oracles()
+
+    # Double-slash cannot escape self.out_dir; ${MESH_OUT_DIR} read and edit work cleanly.
+    out_r, err_r = await agent.tools.execute("read", {"path": "${MESH_OUT_DIR}//oracles/check.py"}, "r1")
+    assert err_r is False and "print('ok')" in out_r
+    _, err_e = await agent.tools.execute(
+        "edit",
+        {"path": "$MESH_OUT_DIR/oracles/check.py", "old_text": "ok", "new_text": "pass"},
+        "e1",
+    )
+    assert err_e is False and "print('pass')" in expected_oracle.read_text(encoding="utf-8")
+
+    # local_change_sets resolves $MESH_OUT_DIR alias to the exact same Path as the expanded path.
+    plan = local_change_sets(
+        [
+            {"name": "edit", "arguments": {"path": "$MESH_OUT_DIR/oracles/check.py", "old_text": "a", "new_text": "b"}},
+            {"name": "read", "arguments": {"path": str(expected_oracle)}},
+        ],
+        normalize_path=agent.tools._expand_local_path,
+    )
+    assert 0 in plan and 1 in plan and plan[0] is plan[1]
+
+    # Telemetry classifies $MESH_OUT_DIR/oracles/check.py as internal (does NOT set _last_edit_turn).
+    churn_notes: list[str] = []
+    for i in range(STAGNATION_EDIT_THRESHOLD):
+        agent.turn = 10 + i
+        agent._update_runtime_telemetry(
+            [{"id": f"e{i}", "name": "edit", "arguments": {"path": "$MESH_OUT_DIR/oracles/check.py"}}],
+            [{"id": f"e{i}", "name": "edit", "content": "ok", "is_error": False}],
+            agent.tools._mod_epoch,
+            churn_notes,
+        )
+    assert agent._last_edit_turn == 0
+    assert any("edited verification/scratch script" in n for n in churn_notes)
+
+    # Isolated worker also expands $TMPDIR/ to out_dir; non-isolated parent does NOT expand $TMPDIR/.
+    worker = MeshAgent(
+        llm=object(),
+        emit=lambda _: None,
+        session_dir=tmp_path / "wsess",
+        depth=1,
+        subagent_id="s1",
+        subagent_mode="worker",
+        subagent_scope="web01",
+        isolate_tmpdir=True,
+    )
+    _, werr = await worker.tools.execute("write", {"path": "$TMPDIR/scratch.txt", "content": "hi\n"}, "wt1")
+    assert werr is False
+    assert (worker.out_dir / "scratch.txt").read_text(encoding="utf-8") == "hi\n"
+    assert agent.tools._expand_local_path("$TMPDIR/scratch.txt") == "$TMPDIR/scratch.txt"
+
+
 def test_overflow_markers_do_not_misclassify_output_max_tokens_errors():
     # Pure output-limit errors must NOT be classified as context overflow even when containing
     # "exceeds the maximum" or "token count".
@@ -244,6 +350,7 @@ def test_overflow_markers_do_not_misclassify_output_max_tokens_errors():
 
     # Genuine context/input overflow errors remain True, even when error also mentions max_tokens!
     assert is_context_overflow_text("Requested token count exceeds the model's maximum") is True
+    assert is_context_overflow_text("input tokens (190000) + max_tokens (24576) exceeds the maximum") is True
     assert (
         is_context_overflow_text(
             "This model's maximum context length is 200000 tokens. However, your request has 185000 input tokens. "
@@ -321,3 +428,34 @@ async def test_mid_run_max_tokens_failover_retries_before_compaction(monkeypatch
     assert exc_info.value.is_context_overflow is True
     assert len(seen) == 1 and seen[0]["max_tokens"] == OPENROUTER_DEFAULT_MAX_TOKENS
     assert llm3._omit_default_max_tokens == [False]
+
+    # 4. P2-1 regression: "Prompt tokens (...) + max_tokens (...) exceeds limit" (no overflow marker) still
+    #    retries without default max_tokens instead of falling through to False!
+    seen.clear()
+
+    def fake_prompt_plus_max_limit(self, url, headers, body):
+        seen.append(dict(body))
+        if "max_tokens" in body:
+            raise HTTPStatusError(400, "Prompt tokens (190000) + max_tokens (24576) exceeds limit (200000)")
+        return ok_raw
+
+    monkeypatch.setattr(ProxyLLM, "_post", fake_prompt_plus_max_limit)
+    llm4 = ProxyLLM(base_cfg, tools=MESH_TOOL_DEFS)
+    r4 = await llm4.complete(large_hist)
+    assert r4["text"] == "ok" and len(seen) == 2 and "max_tokens" not in seen[1]
+
+    # 5. P2-1 regression: "input tokens (190000) + max_tokens (24576) exceeds the maximum" on large history
+    #    matches _INPUT_CONTEXT_MARKERS ("input token") and keeps max_tokens=24_576 for compaction!
+    seen.clear()
+
+    def fake_input_tokens_overflow(self, url, headers, body):
+        seen.append(dict(body))
+        raise HTTPStatusError(400, "input tokens (190000) + max_tokens (24576) exceeds the maximum (200000)")
+
+    monkeypatch.setattr(ProxyLLM, "_post", fake_input_tokens_overflow)
+    llm5 = ProxyLLM(base_cfg, tools=MESH_TOOL_DEFS)
+    with pytest.raises(HTTPStatusError) as exc5:
+        await llm5.complete(large_hist)
+    assert exc5.value.is_context_overflow is True
+    assert len(seen) == 1 and seen[0]["max_tokens"] == OPENROUTER_DEFAULT_MAX_TOKENS
+    assert llm5._omit_default_max_tokens == [False]
